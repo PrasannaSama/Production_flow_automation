@@ -1,0 +1,781 @@
+{
+ "Electrical": {
+  "id": "36",
+  "subs": {
+   "Wires & Cables": {
+    "id": "60",
+    "brands": {
+     "CabONE": "35",
+     "Fab": "36",
+     "Vrinda Cab": "37",
+     "GVD": "38",
+     "Vault Plus": "39",
+     "Finoflex": "40",
+     "Havells": "41",
+     "RK Plus Gold": "42",
+     "RK Metro": "43",
+     "KEI": "34",
+     "Polysmart": "44",
+     "Fabgold": "46",
+     "Elson": "57",
+     "Polycab": "58",
+     "Damor": "59",
+     "Generic": "60",
+     "CP Plus": "61",
+     "Beware": "62",
+     "Solar Universe India": "63",
+     "Orbit": "64",
+     "Knipex": "65",
+     "Noveau": "66",
+     "Hilti": "67",
+     "Dehmy": "68"
+    }
+   },
+   "Switches & Sockets": {
+    "id": "61",
+    "brands": {
+     "Fybros": "47",
+     "Cona": "48",
+     "D-Link": "49",
+     "Hillgrove": "50",
+     "Walkers": "51",
+     "Fedus": "52",
+     "Daybetter": "53",
+     "Silicon Gold": "54",
+     "Magik": "55",
+     "Gold Coast": "56",
+     "Silicon": "95",
+     "Anchor": "96",
+     "Hager": "97",
+     "Havells": "98",
+     "Dewon Electric": "99",
+     "Finery": "100",
+     "Sk": "101",
+     "Sturlite": "102",
+     "Power N Pack": "103",
+     "Ausha": "104",
+     "Goldmedal": "105",
+     "EC Box India": "106"
+    }
+   },
+   "Circuits & Breakers": {
+    "id": "148",
+    "brands": {
+     "Havells": "370",
+     "Schneider Electric": "371"
+    }
+   },
+   "Lights": {
+    "id": "62",
+    "brands": {
+     "ARCIS": "458",
+     "EGK": "69",
+     "RSCT": "70",
+     "Gesto": "71",
+     "Orient": "72",
+     "Balwaan Krishi": "73",
+     "DP": "74",
+     "Murphy": "76",
+     "Compact": "75",
+     "Ever Forever": "77",
+     "LumoGen": "78",
+     "Gift Max": "79",
+     "Cybernautt": "80",
+     "Fluke": "81",
+     "ACME": "82",
+     "Groz": "83",
+     "Gigawatts": "84",
+     "ELECOPTO": "85",
+     "Navani": "86",
+     "Schneider Electric": "87",
+     "Legero": "88",
+     "HomeMate": "89",
+     "Surya": "90",
+     "d.light": "91",
+     "Conbrio Electro": "92",
+     "DeoDap": "93",
+     "Philips": "94",
+     "Oreva": "372",
+     "Crompton": "379"
+    }
+   }
+  }
+ },
+ "Hardware": {
+  "id": "42",
+  "subs": {
+   "Nails": {
+    "id": "90",
+    "brands": {
+     "Jinka": "374",
+     "Mastership": "283"
+    }
+   },
+   "Toolkits": {
+    "id": "201",
+    "brands": {
+     "Hinch": "473"
+    }
+   },
+   "Wardrobe Accessories": {
+    "id": "200",
+    "brands": {
+     "Tonex": "470"
+    }
+   },
+   "kitchen Hardware": {
+    "id": "149",
+    "brands": {
+     "Implemental": "376",
+     "Tonex": "469"
+    }
+   },
+   "Fasteners": {
+    "id": "191",
+    "brands": {
+     "Hilti": "380",
+     "Unbrako": "381"
+    }
+   },
+   "Cabinet Hardware": {
+    "id": "152",
+    "brands": {
+     "Ferguson": "453",
+     "RAB": "377",
+     "Mix & Match": "378"
+    }
+   },
+   "Door Hardware": {
+    "id": "150",
+    "brands": {
+     "Atom": "367"
+    }
+   },
+   "Locks": {
+    "id": "151",
+    "brands": {
+     "Godrej": "454",
+     "Europa": "456",
+     "Onjecx": "368",
+     "Harrison": "369",
+     "Plantex": "384",
+     "Shrida": "385"
+    }
+   },
+   "Curtain Hardware": {
+    "id": "192",
+    "brands": {
+     "EBCO": "449",
+     "Hettich": "450",
+     "Ap\u00e1ce": "455",
+     "Generic": "382",
+     "Harrison": "383",
+     "Implemental": "394"
+    }
+   },
+   "Glass Fitting Hardware": {
+    "id": "190",
+    "brands": {
+     "FTC Shree": "452",
+     "Zaha": "386"
+    }
+   }
+  }
+ },
+ "Plumbing": {
+  "id": "37",
+  "subs": {
+   "Water Pipe": {
+    "id": "153",
+    "brands": {
+     "Neptune": "373",
+     "Zephyr": "387"
+    }
+   },
+   "SWR Pipe": {
+    "id": "193",
+    "brands": {
+     "Prince": "392",
+     "Parryware": "393"
+    }
+   },
+   "Water Pipe Fitting": {
+    "id": "165",
+    "brands": {
+     "Ashirvad": "395",
+     "Kamal Agrotech": "388",
+     "Sanjay Chilly": "389",
+     "Marex": "471"
+    }
+   },
+   "SWR Fitting": {
+    "id": "161",
+    "brands": {
+     "Ashirvadh": "451"
+    }
+   },
+   "Pumps": {
+    "id": "164",
+    "brands": {
+     "Havells": "390",
+     "JEW POWERPAC": "391"
+    }
+   },
+   "Tanks": {
+    "id": "158",
+    "brands": {
+     "Sintex": "396"
+    }
+   },
+   "Tapes, Adhesives and Cleaners": {
+    "id": "154",
+    "brands": {
+     "MM WILL CARE": "397"
+    }
+   },
+   "Accessories": {
+    "id": "163",
+    "brands": {
+     "Futura": "398"
+    }
+   }
+  }
+ },
+ "Power Tools": {
+  "id": "88",
+  "subs": {
+   "Power Tools": {
+    "id": "188",
+    "brands": {
+     "Polymak": "399",
+     "Voltz": "400"
+    }
+   },
+   "Hand Tools": {
+    "id": "189",
+    "brands": {
+     "Breeze": "401",
+     "Ingco": "402"
+    }
+   },
+   "Power Tools Accessories": {
+    "id": "138",
+    "brands": {
+     "Bosch": "357",
+     "Taparia": "358",
+     "Ingco": "359"
+    }
+   },
+   "Garden Tools": {
+    "id": "139",
+    "brands": {
+     "Korma": "403",
+     "Natures": "404",
+     "hinchmart": "366",
+     "Amazon Basics": "360"
+    }
+   },
+   "Safety Equipment": {
+    "id": "140",
+    "brands": {
+     "Safepro": "405",
+     "Eco Fire": "406"
+    }
+   },
+   "Ladders & Laundry": {
+    "id": "141",
+    "brands": {
+     "Bathla": "407",
+     "Amazon Basics": "361",
+     "Plantex": "362"
+    }
+   }
+  }
+ },
+ "Interior": {
+  "id": "38",
+  "subs": {
+   "louvers": {
+    "id": "198",
+    "brands": {
+     "gold line louvers": "467",
+     "amber": "462",
+     "WPC louvers": "466"
+    }
+   },
+   "Decorative": {
+    "id": "109",
+    "brands": {
+     "BEHOMA": "321",
+     "Craft Vatika": "322",
+     "eCraftIndia": "323",
+     "JaipurCrafts": "324",
+     "SATYAM KRAFT": "325",
+     "zart": "326"
+    }
+   },
+   "Plywood & Boards": {
+    "id": "100",
+    "brands": {
+     "Amazon Basics": "320"
+    }
+   },
+   "Decorative Panels": {
+    "id": "101",
+    "brands": {
+     "FLEX PVC": "457",
+     "vistara panels": "464",
+     "DSPL": "465",
+     "3D PVC Panels": "468",
+     "Gigalumi": "227",
+     "MNH": "474",
+     "WPC": "475",
+     "Ryan": "476"
+    }
+   },
+   "Laminates": {
+    "id": "102",
+    "brands": {
+     "shiva shakti laminates pvt.ltd": "460",
+     "overlay": "461",
+     "Alevera": "463",
+     "VMS": "228"
+    }
+   },
+   "Living": {
+    "id": "107",
+    "brands": {
+     "Amazon Brand - Solimo": "333"
+    }
+   },
+   "Bedroom": {
+    "id": "105",
+    "brands": {
+     "Plantex": "408"
+    }
+   },
+   "Kitchen": {
+    "id": "104",
+    "brands": {
+     "Kapli": "240",
+     "DigiSmart": "241",
+     "Faber": "242",
+     "Fogger": "243",
+     "hindware": "244",
+     "Longway": "245",
+     "vids": "246",
+     "brightflame": "247",
+     "Bajaj": "248",
+     "Rich Flame": "249",
+     "Usha": "250"
+    }
+   },
+   "Dining": {
+    "id": "106",
+    "brands": {
+     "Colovila": "409",
+     "Japanese": "412",
+     "Classic Essentials": "229",
+     "Gift Kya De": "230",
+     "iLife": "231",
+     "Divatos": "232",
+     "i Ware": "233",
+     "TradeAiza": "234",
+     "Pringle": "235",
+     "Sigri Wala": "236",
+     "Urban Chef": "237",
+     "Cookaid": "238",
+     "Amour": "239",
+     "BNR Exports": "251"
+    }
+   },
+   "Kids Room": {
+    "id": "108",
+    "brands": {
+     "HASTHIP": "327",
+     "JAAMSO ROYALS": "328",
+     "EKDALI": "329",
+     "Wondever": "330"
+    }
+   }
+  }
+ },
+ "Exterior": {
+  "id": "39",
+  "subs": {
+   "ACP Cladding": {
+    "id": "84",
+    "brands": {
+     "Falken": "338",
+     "V-lite": "339"
+    }
+   },
+   "Lights": {
+    "id": "87",
+    "brands": {
+     "Desidiya": "421",
+     "Generic": "422",
+     "Nexus": "276",
+     "Crompton": "277",
+     "C & S": "278"
+    }
+   },
+   "Paints": {
+    "id": "86",
+    "brands": {
+     "Granotone": "254",
+     "Magic Paints": "255",
+     "Starshield": "256",
+     "Rust-Oleum": "257",
+     "Aerol": "258",
+     "Dulux": "259",
+     "RAL": "260",
+     "Asian Paints": "261",
+     "Zinga": "262",
+     "WinnerOne": "263",
+     "Birla Opus": "264",
+     "Nerolac": "265",
+     "Indigo": "266",
+     "LuminX": "267",
+     "SD Paints": "268"
+    }
+   },
+   "Panels": {
+    "id": "85",
+    "brands": {
+     "Plantex": "273",
+     "MMT Acoustix": "274"
+    }
+   }
+  }
+ },
+ "Furniture": {
+  "id": "41",
+  "subs": {
+   "Beds": {
+    "id": "73",
+    "brands": {
+     "Yes Kay": "410",
+     "Wakefit": "306",
+     "Nilkamal": "307",
+     "Spacewood": "308",
+     "Interio by Godrej": "309"
+    }
+   },
+   "Sofa": {
+    "id": "75",
+    "brands": {
+     "Casaliving Garcia": "411",
+     "Wakefit": "413",
+     "Torque": "310",
+     "LEGACY OF COMFORT": "311",
+     "CALANDIS": "312",
+     "WESTIDO": "313",
+     "KENDALWOOD": "314",
+     "Furny": "315"
+    }
+   },
+   "Dining Table": {
+    "id": "76",
+    "brands": {
+     "Saajawat": "414",
+     "Wakefit Falafel": "415"
+    }
+   },
+   "Central Tables": {
+    "id": "77",
+    "brands": {
+     "Wakefit Mocha": "416",
+     "Barev Teak": "417",
+     "RIZIK STORE": "316"
+    }
+   },
+   "Side Tables": {
+    "id": "80",
+    "brands": {
+     "Wakefit Curran": "418",
+     "Classic Concepts": "284",
+     "Angel Furniture": "285",
+     "The Attic": "286"
+    }
+   },
+   "Outdoor Furniture": {
+    "id": "79",
+    "brands": {
+     "Wakefit Taco": "419",
+     "Rose": "289"
+    }
+   },
+   "Mattress": {
+    "id": "74",
+    "brands": {
+     "Wakefit": "420",
+     "MPS": "290",
+     "Khaitan": "291"
+    }
+   }
+  }
+ },
+ "paints": {
+  "id": "94",
+  "subs": {}
+ },
+ "Home Decor": {
+  "id": "97",
+  "subs": {}
+ },
+ "Home Appliances": {
+  "id": "87",
+  "subs": {
+   "Air Conditioner": {
+    "id": "130",
+    "brands": {
+     "parasonic": "425",
+     "panasonic": "426",
+     "Hitachi": "428",
+     "Daikin": "334"
+    }
+   },
+   "Chimney": {
+    "id": "134",
+    "brands": {
+     "Elica": "434",
+     "Faber": "342"
+    }
+   },
+   "Electric Kettle": {
+    "id": "132",
+    "brands": {
+     "Pigeon": "430",
+     "Hafele": "431",
+     "Ervo": "336"
+    }
+   },
+   "Gas Stove": {
+    "id": "136",
+    "brands": {
+     "gas": "427",
+     "Dorado": "435",
+     "butterfly": "436"
+    }
+   },
+   "Induction Cooktop": {
+    "id": "135",
+    "brands": {
+     "Luteti": "423",
+     "Philips": "424",
+     "Pigeon": "337"
+    }
+   },
+   "Iron Box": {
+    "id": "133",
+    "brands": {
+     "Wipro": "432",
+     "Bajaj": "433",
+     "Orient": "340",
+     "Havells": "341"
+    }
+   },
+   "Mixer Grinder": {
+    "id": "131",
+    "brands": {
+     "Philips": "429",
+     "Preethi": "335"
+    }
+   }
+  }
+ },
+ "Home kitchen": {
+  "id": "96",
+  "subs": {
+   "Kitchen Appliances": {
+    "id": "197",
+    "brands": {
+     "Vastate": "441",
+     "Cookaura": "442",
+     "Indo Glow": "443",
+     "Quickslice": "444",
+     "Siplix": "445",
+     "SILER CAEST": "446"
+    }
+   },
+   "Kitchen & Dining": {
+    "id": "196",
+    "brands": {
+     "SuTai": "438",
+     "Apex": "439",
+     "Home Chef": "440"
+    }
+   },
+   "Kitchen Furniture": {
+    "id": "195",
+    "brands": {}
+   }
+  }
+ },
+ "Home Improvement": {
+  "id": "95",
+  "subs": {
+   "Household Supplies": {
+    "id": "194",
+    "brands": {
+     "Organivo": "437",
+     "Velvet Wipe": "447",
+     "Storenzo": "448"
+    }
+   }
+  }
+ },
+ "Civil": {
+  "id": "35",
+  "subs": {
+   "Digital Measurement": {
+    "id": "56",
+    "brands": {
+     "Bosch": "343",
+     "Stanley": "344",
+     "iBELL": "345"
+    }
+   },
+   "Tools": {
+    "id": "55",
+    "brands": {}
+   },
+   "Doors & Windows": {
+    "id": "57",
+    "brands": {
+     "HOMEMONDE": "346",
+     "Amazon Basics": "347"
+    }
+   }
+  }
+ },
+ "Plywood & Laminates": {
+  "id": "89",
+  "subs": {
+   "HDMR Board": {
+    "id": "144",
+    "brands": {
+     "Pyneer": "351"
+    }
+   },
+   "Laminates": {
+    "id": "145",
+    "brands": {
+     "shiva shakth laminates pvt.ltd": "459",
+     "SUNBIRD": "352",
+     "HOMEMATE": "353"
+    }
+   },
+   "MDF Board": {
+    "id": "143",
+    "brands": {
+     "Pyneer": "350"
+    }
+   },
+   "Plywood": {
+    "id": "142",
+    "brands": {
+     "Plyneer": "348",
+     "CALANDIS": "349"
+    }
+   }
+  }
+ },
+ "walldecors": {
+  "id": "98",
+  "subs": {
+   "Basketball Wall Decals": {
+    "id": "182",
+    "brands": {}
+   },
+   "Wall Tiles": {
+    "id": "203",
+    "brands": {
+     "Alpine Agencies": "477"
+    }
+   },
+   "Wall moulding": {
+    "id": "202",
+    "brands": {
+     "JRG": "478"
+    }
+   },
+   "Urban Wall Decals": {
+    "id": "186",
+    "brands": {}
+   },
+   "Train Wall Decals": {
+    "id": "181",
+    "brands": {}
+   },
+   "Technology Wall Decals": {
+    "id": "183",
+    "brands": {}
+   },
+   "Ocean Wall Decals": {
+    "id": "180",
+    "brands": {}
+   },
+   "Home Decor Wall Decals": {
+    "id": "169",
+    "brands": {
+     "hinch mart": "365",
+     "Sanjeevani Art & Crafts": "472"
+    }
+   },
+   "Girls Wall Decals": {
+    "id": "173",
+    "brands": {}
+   },
+   "Geometric Wall Decals": {
+    "id": "187",
+    "brands": {}
+   },
+   "Food Wall Decals": {
+    "id": "184",
+    "brands": {}
+   },
+   "Art Wall Decals": {
+    "id": "185",
+    "brands": {}
+   },
+   "Kids Wall Decals": {
+    "id": "170",
+    "brands": {}
+   },
+   "Nursery Wall Decals": {
+    "id": "171",
+    "brands": {}
+   },
+   "Boys Wall Decals": {
+    "id": "172",
+    "brands": {}
+   },
+   "Tree Wall Decals": {
+    "id": "174",
+    "brands": {}
+   },
+   "Minecraft Wall Decals": {
+    "id": "175",
+    "brands": {}
+   },
+   "Dinosaur Wall Decals": {
+    "id": "176",
+    "brands": {}
+   },
+   "Custom Wall Decals": {
+    "id": "177",
+    "brands": {}
+   },
+   "Motivational Wall Decals": {
+    "id": "178",
+    "brands": {}
+   },
+   "Flower Wall Decals": {
+    "id": "179",
+    "brands": {}
+   }
+  }
+ }
+}

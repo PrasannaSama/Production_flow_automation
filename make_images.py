@@ -1,0 +1,251 @@
+r"""
+make_images.py - FREE: builds 2 extra listing images per product from products.json
+
+  <sku>_info.png   features + specifications image  (filled from the JSON, no invented facts)
+  <sku>_room.png   panel shown on a room wall       (real panel image warped onto a room photo)
+
+It then adds both files to the product's "images" list, so add_products.js uploads
+   1) white-background main image   2) info image   3) room image
+
+INSTALL:  pip install opencv-python-headless numpy pillow
+RUN:      python make_images.py                      (uses products.json, images/, rooms/)
+          python make_images.py --demo-room          (creates a demo room in rooms/ to test)
+
+ROOMS: put room photos in  rooms/  with a matching  <name>.json  that marks the wall area, e.g.
+   rooms/living1.jpg
+   rooms/living1.json  ->  {"wall_quad": [[x1,y1],[x2,y2],[x3,y3],[x4,y4]],   # TL, TR, BR, BL corners of the wall
+                            "wall_width_ft": 12,                               # real width of that wall
+                            "mask": "living1_mask.png"}                        # optional: white = wall, black = sofa/TV etc.
+   Use your OWN photos or free-licence ones (Pexels / Unsplash) - check the licence.
+"""
+import argparse, glob, json, os, re, textwrap
+import cv2
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+import image_tools as imt
+
+FONT_BOLD = ['C:/Windows/Fonts/arialbd.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf']
+FONT_REG = ['C:/Windows/Fonts/arial.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf']
+
+def font(size, bold=False):
+    for p in (FONT_BOLD if bold else FONT_REG):
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+def trim_white(img, tol=245):
+    a = np.array(img.convert('RGB'))
+    mask = (a < tol).any(axis=2)
+    ys, xs = np.where(mask)
+    return img.crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
+
+# ---------------------------------------------------------------- placement suggestions
+def placements(p):
+    if p.get('placements'):
+        return p['placements']
+    c = (p.get('specs', {}).get('Colour', '') + ' ' + p.get('title', '')).lower()
+    if any(k in c for k in ('black', 'charcoal', 'slate', 'dark', 'grey', 'gray')):
+        return ['Living room TV wall', 'Home theatre / lounge', 'Office reception']
+    if any(k in c for k in ('white', 'ivory', 'marble', 'beige', 'taupe', 'sage', 'green')):
+        return ['Bedroom headboard wall', 'Entrance foyer', 'Dining accent wall']
+    return ['Living room feature wall', 'TV unit back panel', 'Study / office wall']
+
+def features(p):
+    s = p.get('specs', {})
+    f = []
+    st = s.get('Style')
+    if st: f.append(f'{st} design')
+    try:
+        w, l = float(s['Width(mm)']), float(s['Length(mm)'])
+        f.append(f'Covers {w * l / 92903:.0f} sq ft per panel')
+        f.append(f'{w / 25.4:.0f} in wide x {l / 304.8:.0f} ft long')
+    except (KeyError, ValueError):
+        pass
+    if s.get('Thickness(mm)'): f.append(f"{s['Thickness(mm)']} mm thickness")
+    f += p.get('features', [])            # extra facts added by a person / the web-enrichment step
+    return f[:7]
+
+# ---------------------------------------------------------------- 1) features + specifications image
+def infographic(p, product_img_path, out):
+    S = 1000
+    img = Image.new('RGB', (S, S), 'white')
+    d = ImageDraw.Draw(img)
+    NAVY, GOLD, GREY = (22, 30, 46), (201, 150, 28), (90, 95, 105)
+    d.rectangle([0, 0, S, 130], fill=NAVY)
+    y = 22
+    for line in textwrap.wrap(p['title'].split(' (')[0], 46)[:2]:
+        d.text((40, y), line, font=font(34, True), fill='white'); y += 44
+    d.rectangle([0, 130, S, 138], fill=GOLD)
+
+    prod = trim_white(Image.open(product_img_path))
+    prod.thumbnail((420, 640))
+    img.paste(prod, (40, 170))
+    d.rectangle([40 - 2, 170 - 2, 40 + prod.width + 1, 170 + prod.height + 1], outline=(220, 220, 220), width=2)
+
+    x0, y = 510, 168
+    d.text((x0, y), 'SPECIFICATIONS', font=font(26, True), fill=GOLD); y += 40
+    s = p.get('specs', {})
+    rows = []
+    if s.get('Model'): rows.append(('Model', s['Model']))
+    try:
+        rows.append(('Size', f"{float(s['Width(mm)'])/25.4:.0f} in x {float(s['Length(mm)'])/304.8:.0f} ft "
+                             f"({s['Width(mm)']} x {s['Length(mm)']} mm)"))
+    except (KeyError, ValueError):
+        pass
+    if s.get('Thickness(mm)'): rows.append(('Thickness', f"{s['Thickness(mm)']} mm"))
+    if s.get('Colour'): rows.append(('Colour', s['Colour']))
+    for k, v in s.items():
+        if k not in ('Model', 'Width(mm)', 'Length(mm)', 'Thickness(mm)', 'Colour') and v:
+            rows.append((k, v))
+    for i, (k, v) in enumerate(rows[:7]):
+        if i % 2 == 0: d.rectangle([x0 - 10, y - 4, S - 30, y + 44], fill=(246, 247, 249))
+        d.text((x0, y + 6), k, font=font(22, True), fill=NAVY)
+        vv = textwrap.wrap(str(v), 24)[:2]
+        for j, t in enumerate(vv):
+            d.text((x0 + 150, y + 6 + j * 22 - (11 if len(vv) > 1 else 0) + (6 if len(vv) > 1 else 0)), t, font=font(21), fill=GREY)
+        y += 52
+
+    y += 18
+    d.text((x0, y), 'KEY FEATURES', font=font(26, True), fill=GOLD); y += 40
+    for f in features(p)[:5]:
+        d.ellipse([x0, y + 8, x0 + 12, y + 20], fill=GOLD)
+        d.text((x0 + 26, y), f, font=font(22), fill=NAVY); y += 36
+
+    d.rectangle([0, 830, S, 920], fill=(246, 247, 249))
+    d.text((40, 842), 'IDEAL FOR', font=font(22, True), fill=GOLD)
+    d.text((40, 874), '  |  '.join(placements(p)), font=font(24, True), fill=NAVY)
+    d.rectangle([0, 920, S, S], fill=NAVY)
+    d.text((40, 938), p.get('brand', p['title'].split()[0]), font=font(30, True), fill='white')
+    d.text((40, 978), 'Image for illustration. Actual colour and grain may vary slightly.', font=font(15), fill=(190, 195, 205))
+    img.save(out)
+
+# ---------------------------------------------------------------- 2) product on a room wall
+def wall_texture(product_img_path, wall_w_ft, wall_h_ft, px_per_ft=140):
+    """The product image is ~12 in wide, so tile it side by side across the wall.
+    The photo's own light gradient is removed and rows are mirrored so the repeats blend."""
+    tile = trim_white(Image.open(product_img_path)).convert('RGB')
+    w0, h0 = tile.size
+    # use only a thin middle band: vertical strips look the same all the way up, and it avoids glare/shadow patches
+    tile = tile.crop((int(w0 * 0.02), int(h0 * 0.44), int(w0 * 0.98), int(h0 * 0.56)))
+    tw = px_per_ft                                   # one panel = 12 in = 1 ft wide
+    th = int(tile.height * tw / tile.width)
+    t = np.array(tile.resize((tw, th), Image.LANCZOS)).astype(np.float32)
+    low = cv2.GaussianBlur(t, (0, 0), sigmaX=tw * 2, sigmaY=max(th * 0.35, 1))   # slow light change only
+    t = np.clip(t / np.maximum(low, 1) * low.mean(axis=(0, 1)), 0, 255)
+    t = t.astype(np.uint8)
+    nx, ny = int(np.ceil(wall_w_ft)) + 1, int(np.ceil(wall_h_ft * px_per_ft / th)) + 1
+    row = np.tile(t, (1, nx, 1))
+    rows = [row if i % 2 == 0 else row[::-1] for i in range(ny)]   # mirror alternate rows
+    tex = np.concatenate(rows, axis=0)
+    return tex[:int(wall_h_ft * px_per_ft), :int(wall_w_ft * px_per_ft)]
+
+def room_image(product_img_path, room_path, cfg, out):
+    room = cv2.cvtColor(cv2.imread(room_path), cv2.COLOR_BGR2RGB)
+    H, W = room.shape[:2]
+    quad = np.float32(cfg['wall_quad'])
+    wft = cfg.get('wall_width_ft', 10)
+    hft = cfg.get('wall_height_ft', wft * 0.62)
+    tex = wall_texture(product_img_path, wft, hft)
+    th, tw = tex.shape[:2]
+    M = cv2.getPerspectiveTransform(np.float32([[0, 0], [tw, 0], [tw, th], [0, th]]), quad)
+    warped = cv2.warpPerspective(tex, M, (W, H), flags=cv2.INTER_AREA)
+    mask = cv2.warpPerspective(np.full((th, tw), 255, np.uint8), M, (W, H))
+    if cfg.get('mask'):
+        mp = os.path.join(os.path.dirname(room_path), cfg['mask'])
+        m2 = cv2.resize(cv2.imread(mp, 0), (W, H))
+        mask = cv2.bitwise_and(mask, m2)
+    # keep the room's own light and shadow on the wall so it looks natural
+    shade = cv2.GaussianBlur(cv2.cvtColor(room, cv2.COLOR_RGB2GRAY), (0, 0), 25).astype(np.float32)
+    inside = mask > 0
+    ref = np.median(shade[inside]) if inside.any() else 128
+    gain = np.clip(shade / max(ref, 1), 0.75, 1.15)[..., None]
+    lit = np.clip(warped.astype(np.float32) * gain, 0, 255)
+    a = (cv2.GaussianBlur(mask, (5, 5), 0).astype(np.float32) / 255.0)[..., None]
+    comp = room.astype(np.float32) * (1 - a) + lit * a
+    Image.fromarray(comp.astype(np.uint8)).save(out)
+
+# ---------------------------------------------------------------- demo room (only for testing the pipeline)
+def make_demo_room(folder='rooms'):
+    os.makedirs(folder, exist_ok=True)
+    W, H = 1600, 1000
+    im = Image.new('RGB', (W, H), (232, 226, 216)); d = ImageDraw.Draw(im)
+    for y in range(H):                                   # soft light gradient on the wall
+        v = int(238 - 26 * (y / H)); d.line([(0, y), (W, y)], fill=(v, v - 5, v - 14))
+    d.rectangle([0, 720, W, H], fill=(150, 112, 78))      # floor
+    for x in range(0, W, 160): d.line([(x, 720), (x - 90, H)], fill=(128, 94, 64), width=3)
+    d.rectangle([0, 712, W, 722], fill=(245, 245, 245))   # skirting
+    d.rounded_rectangle([420, 560, 1180, 760], 30, fill=(70, 78, 92))     # sofa base
+    d.rounded_rectangle([420, 470, 1180, 620], 40, fill=(82, 91, 108))    # sofa back
+    d.rounded_rectangle([470, 600, 800, 700], 20, fill=(96, 106, 124))
+    d.rounded_rectangle([800, 600, 1130, 700], 20, fill=(96, 106, 124))
+    d.ellipse([1290, 650, 1370, 740], fill=(60, 120, 80)); d.rectangle([1322, 700, 1338, 770], fill=(90, 60, 40))
+    d.rectangle([1285, 735, 1375, 790], fill=(220, 220, 220))             # plant pot
+    im.save(os.path.join(folder, 'demo_living.png'))
+    m = Image.new('L', (W, H), 0); md = ImageDraw.Draw(m)
+    md.rectangle([140, 90, 1460, 712], fill=255)                          # wall area
+    md.rounded_rectangle([420, 470, 1180, 760], 40, fill=0)               # sofa blocks the wall
+    md.ellipse([1290, 650, 1370, 740], fill=0)
+    m.save(os.path.join(folder, 'demo_living_mask.png'))
+    json.dump({'wall_quad': [[140, 90], [1460, 90], [1460, 712], [140, 712]], 'wall_width_ft': 11,
+               'wall_height_ft': 7.4, 'mask': 'demo_living_mask.png'},
+              open(os.path.join(folder, 'demo_living.json'), 'w'))
+
+
+def add_extra_images(products, base_dir, rooms_dir='rooms', info=True, room=True, only=None):
+    """Adds <stem>_info.png and <stem>_room.png after each product's main image (used by the app)."""
+    rooms = [(f, json.load(open(os.path.splitext(f)[0] + '.json')))
+             for f in sorted(glob.glob(os.path.join(rooms_dir, '*.*')))
+             if f.lower().endswith(('.jpg', '.jpeg', '.png')) and 'mask' not in f.lower()
+             and os.path.exists(os.path.splitext(f)[0] + '.json')] if room else []
+    for n, p in enumerate(products):
+        if only and p['sku'] != only or not p.get('include', True) or not p.get('images'):
+            continue
+        main_img = imt.active_image_path(base_dir, p)
+        if not main_img or not os.path.isfile(main_img):
+            continue
+        stem = os.path.splitext(os.path.basename(p['images'][0]))[0]
+        outs = []
+        if info:
+            rel = f'images/{stem}_info.png'
+            infographic(p, main_img, os.path.join(base_dir, rel)); outs.append(rel)
+        if rooms:
+            rf, cfg = rooms[n % len(rooms)]
+            rel = f'images/{stem}_room.png'
+            room_image(main_img, rf, cfg, os.path.join(base_dir, rel)); outs.append(rel)
+        p['images'] = [p['images'][0]] + outs
+    return products
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--products', default='products.json')
+    ap.add_argument('--rooms', default='rooms')
+    ap.add_argument('--demo-room', action='store_true')
+    ap.add_argument('--only', help='only this SKU')
+    a = ap.parse_args()
+    if a.demo_room: make_demo_room(a.rooms); print('demo room created in', a.rooms)
+
+    base = os.path.dirname(os.path.abspath(a.products))
+    products = json.load(open(a.products))
+    rooms = [(f, json.load(open(os.path.splitext(f)[0] + '.json')))
+             for f in sorted(glob.glob(os.path.join(a.rooms, '*.*')))
+             if f.lower().endswith(('.jpg', '.jpeg', '.png')) and 'mask' not in f.lower()
+             and os.path.exists(os.path.splitext(f)[0] + '.json')]
+    for n, p in enumerate(products):
+        if a.only and p['sku'] != a.only: continue
+        main_img = imt.active_image_path(base, p)
+        if not main_img or not os.path.isfile(main_img):
+            print(p['sku'], '-> no active image'); continue
+        stem = os.path.splitext(os.path.basename(p['images'][0]))[0].replace('_info', '').replace('_room', '')
+        outs = []
+        info = f'images/{stem}_info.png'
+        infographic(p, main_img, os.path.join(base, info)); outs.append(info)
+        if rooms:
+            rf, cfg = rooms[n % len(rooms)]                      # rotate through your room photos
+            room = f'images/{stem}_room.png'
+            room_image(main_img, rf, cfg, os.path.join(base, room)); outs.append(room)
+        p['images'] = [p['images'][0]] + outs                    # main first, then the extras
+        print(p['sku'], '->', ', '.join(outs))
+    json.dump(products, open(a.products, 'w'), indent=2)
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,20 @@
+# Direct dependency pins. Keep Python 3.10 support with compatible versions.
+streamlit==1.54.0; python_version < "3.11"
+streamlit==1.68.0; python_version >= "3.11"
+pandas==2.3.3; python_version < "3.11"
+pandas==3.1.2; python_version >= "3.11"
+pymupdf==1.28.2
+opencv-python-headless==5.1.0.95
+rapidocr-onnxruntime==1.2.3
+numpy==2.2.6; python_version < "3.12"
+numpy==2.5.5; python_version >= "3.12"
+pillow==12.3.0
+playwright==1.66.0
+openpyxl==3.1.5
+xlrd==2.0.2
+python-docx==1.2.0
+python-pptx==1.0.2
+defusedxml==0.7.1
+charset-normalizer==3.5.3
+pywin32==312; sys_platform == "win32"
+ddgs==9.16.1

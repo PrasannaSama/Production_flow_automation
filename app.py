@@ -1,0 +1,802 @@
+"""Seller Product Upload Tool - runs on the seller's own computer, no AI account needed."""
+import hashlib, json, os, re, subprocess, sys
+import pandas as pd
+import streamlit as st
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORK = os.path.join(HERE, 'work')
+ROOMS = os.path.join(HERE, 'rooms')
+TREE = json.load(open(os.path.join(HERE, 'catalog_tree.json'), encoding='utf8'))
+
+st.set_page_config(page_title='ProductFlow — Seller Automation', page_icon='💠', layout='wide')
+import ui_glass
+ui_glass.inject_glass_css()
+
+ss = st.session_state
+ss.setdefault('products', [])
+ss.setdefault('notes', [])
+ss.setdefault('out_dir', None)
+
+import seller_auth
+
+sess = ss.get('seller_session')
+if sess is None or seller_auth.is_session_expired(sess):
+    ui_glass.render_login_hero()
+    if sess is not None:
+        st.warning('Your HinchMart seller session has expired. Please sign in again.')
+        ss.pop('seller_session', None)
+    _, login_col, _ = st.columns([1, 1.5, 1])
+    with login_col:
+        with st.container(border=True):
+            st.subheader('Sign in with HinchMart Seller Account')
+            st.caption('Use your existing HinchMart seller email and password. Passwords are never saved.')
+            with st.form('seller_login_form'):
+                login_email = st.text_input('HinchMart Seller Email')
+                login_password = st.text_input('Password', type='password')
+                submitted = st.form_submit_button('Sign In', type='primary', use_container_width=True)
+            if submitted:
+                try:
+                    with st.spinner('Authenticating with HinchMart seller portal…'):
+                        ss.seller_session = seller_auth.authenticate_seller(login_email, login_password, work_root=WORK)
+                    for k in ('products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'fetched_url', 'read_done', 'pl_review', 'pl_report'):
+                        ss.pop(k, None)
+                    st.rerun()
+                except seller_auth.AuthError as e:
+                    st.error(str(e))
+    st.stop()
+
+SELLER_WORK = seller_auth.get_seller_jobs_root(WORK, sess.seller_id)
+
+# ------------------------------------------------------------------ sidebar: navigation & seller session
+with st.sidebar:
+    st.markdown('### ◆ ProductFlow')
+    nav = st.radio(
+        'Navigation',
+        [
+            'Dashboard',
+            'Upload Catalogue',
+            'Product Processing',
+            'Product Review',
+            'Price Management',
+            'Upload Results',
+            'Job History',
+            'Seller Profile',
+        ],
+        label_visibility='collapsed',
+    )
+    st.divider()
+    st.caption(f'Signed in: **{sess.email}**')
+    st.caption(f'Workspace: `{sess.seller_id}`')
+    if st.button('Sign Out', use_container_width=True):
+        seller_auth.logout_seller(sess)
+        for k in ('seller_session', 'products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'fetched_url', 'read_done', 'pl_review', 'pl_report'):
+            ss.pop(k, None)
+        st.rerun()
+    st.divider()
+    st.header('AI helper (optional)')
+    ai_provider = st.selectbox('Fill details with AI', ['Off', 'Gemini (free key)', 'Other API (OpenRouter, Groq, Mistral, LM Studio...)', 'Ollama (on this PC)'])
+    ai_key, ai_model, ai_base = '', '', ''
+    if ai_provider.startswith('Gemini'):
+        ai_key = st.text_input('Gemini API key', type='password',
+                               help='Free: aistudio.google.com > Get API key. Catalogue pages or selected product images and their details may be sent to Google.')
+        st.caption('Free tier: Google may use requests to improve its products. When Gemini is selected, catalogue page images/text or selected product images and associated details are sent.')
+    elif ai_provider.startswith('Other'):
+        import ai_assist
+        preset = st.selectbox('Service', list(ai_assist.PRESETS))
+        ai_base = st.text_input('API address', value=ai_assist.PRESETS[preset], key=f'base_{preset}')
+        ai_key = st.text_input('API key', type='password', help='Not needed for LM Studio on this PC.')
+        ai_model = st.text_input('Model name', key='oa_model', help='Must be a model that can read images (vision).')
+        if st.button('Find vision models for this key'):
+            try:
+                ss.oa_models = ai_assist.list_openai_models(ai_base, ai_key)
+            except Exception as e:
+                st.error(f'Could not get the model list: {e}')
+        if ss.get('oa_models'):
+            labels = {f"{m}{'  (free)' if f else ''}{'' if v else '  (text only?)'}": m for m, v, f in ss.oa_models[:60]}
+            pick = st.selectbox('Choose a model', list(labels))
+            ai_model = labels[pick]
+            st.caption(f'Using: {ai_model}')
+    elif ai_provider.startswith('Ollama'):
+        ai_model = st.text_input('Ollama vision model', value='qwen2.5vl:7b',
+                                 help='Install Ollama, then run:  ollama pull <this name>')
+
+# ------------------------------------------------------------------ hero & dashboard
+ui_glass.render_hero(sess.email)
+
+_inc = [p for p in ss.products if p.get('include', True)]
+_priced = [p for p in _inc if p.get('price') and float(p.get('price') or 0) > 0]
+_extra_imgs = sum(1 for p in _inc if len(p.get('images') or []) > 1)
+ui_glass.render_stat_cards([
+    ('Products Extracted', str(len(ss.products))),
+    ('Valid Prices', f'{len(_priced)}/{len(_inc)}' if _inc else '0'),
+    ('Extra Images', str(_extra_imgs)),
+    ('Seller Workspace', sess.seller_id),
+])
+
+_has_job = bool(ss.get('job')) and not ss.get('ingest_err')
+_has_prods = bool(ss.products)
+_has_prices = bool(_inc) and len(_priced) == len(_inc)
+_has_imgs = _extra_imgs > 0
+_has_upload = bool(ss.get('upload_done'))
+ui_glass.render_stepper([
+    ('Reading Catalogue', 'done' if _has_job else 'active'),
+    ('Extracting Products', 'done' if _has_prods else ('active' if _has_job else 'pending')),
+    ('Matching Supplier Prices', 'done' if _has_prices else ('active' if _has_prods else 'pending')),
+    ('Validating Products', 'done' if _has_prices else ('active' if _has_prods else 'pending')),
+    ('Preparing Images', 'done' if _has_imgs else ('active' if _has_prods else 'pending')),
+    ('Uploading Products', 'done' if _has_upload else ('active' if _has_prices else 'pending')),
+    ('Generating Report', 'done' if _has_upload else 'pending'),
+])
+
+# ------------------------------------------------------------------ step 1: Input files / URL
+st.header('Step 1 · Read the catalogue')
+import reader_options
+
+def ai_provider_name():
+    return 'gemini' if ai_provider.startswith('Gemini') else ('openai' if ai_provider.startswith('Other') else 'ollama')
+
+def ai_is_ready():
+    if ai_provider == 'Off': return False
+    if ai_provider.startswith('Gemini'): return bool(ai_key)
+    if ai_provider.startswith('Other'): return bool(ai_base and ai_model and (ai_key or 'localhost' in ai_base))
+    return bool(ai_model)
+
+PH = '— choose —'
+c1, c2 = st.columns(2)
+with c1:
+    uploaded = st.file_uploader(
+        'Upload catalogue files (PDF, PNG/JPG/WEBP, Excel, CSV, Word, PowerPoint, or ZIP)',
+        type=['pdf', 'png', 'jpg', 'jpeg', 'webp', 'xlsx', 'xls', 'csv', 'docx', 'doc', 'pptx', 'ppt', 'zip'],
+        accept_multiple_files=True,
+    )
+    u1, u2 = st.columns([4, 1])
+    url_text = u1.text_input('Or direct file URL (optional)', placeholder='https://example.com/catalogue.pdf', key='url_input')
+    if u2.button('Fetch URL', use_container_width=True):
+        import ingest
+        from ingest.safe_url import download_url
+        url_stage = os.path.join(SELLER_WORK, '_url_fetch')
+        os.makedirs(url_stage, exist_ok=True)
+        try:
+            with st.spinner('Downloading file safely…'):
+                dl = download_url(url_text, url_stage)
+            ss['fetched_url'] = {'url': url_text.strip(), 'path': dl.path, 'name': dl.filename, 'size': os.path.getsize(dl.path)}
+            ss.pop('url_err', None)
+        except Exception as e:
+            ss['fetched_url'] = None
+            ss['url_err'] = str(e)
+    if ss.get('url_err'):
+        st.error(ss['url_err'])
+    elif ss.get('fetched_url'):
+        st.caption(f"Fetched: `{ss['fetched_url']['name']}` ({ss['fetched_url']['size'] // 1024} KB)")
+
+    inputs = []
+    if uploaded:
+        import ingest
+        for f in sorted(uploaded, key=lambda x: x.name.lower()) if len(uploaded) > 1 else uploaded:
+            inputs.append(ingest.FileInput(name=f.name, data=f.getbuffer()))
+    if ss.get('fetched_url') and os.path.exists(ss['fetched_url']['path']):
+        import ingest
+        fu = ss['fetched_url']
+        inputs.append(ingest.FileInput(name=fu['name'], path=fu['path']))
+
+    # --- prepare job + auto-detect brand / product type / portal category when inputs change
+    if inputs:
+        det_key = '|'.join(
+            f'{getattr(f, "name", "")}:{len(f.data) if f.data is not None else os.path.getsize(f.path)}'
+            for f in inputs
+        )
+        if ss.get('det_key') != det_key:
+            import ingest, autodetect
+            os.makedirs(SELLER_WORK, exist_ok=True)
+            try:
+                with st.spinner('Preparing pages and scanning details…'):
+                    job = ingest.build_job(inputs, SELLER_WORK)
+                ss.job = job
+                ss.ingest_err = None
+                for k in ('pl_review', 'pl_report', 'ai_problems', 'read_done'):
+                    ss.pop(k, None)
+                try:
+                    ss.det = autodetect.detect_job(job, TREE)
+                except Exception as e:
+                    ss.det = {'how': f'Could not auto-detect ({e}). Please fill the fields by hand.'}
+                d = ss.det
+                ss['f_brand_name'] = d.get('brand_name', '')
+                ss['f_product_name'] = d.get('product_name', '')
+                ss['f_cat'] = d.get('category') or PH
+                sub_ok = d.get('category') and d.get('subcategory') in TREE.get(d.get('category'), {}).get('subs', {})
+                ss['f_sub'] = d['subcategory'] if sub_ok else PH
+                ss['f_brand_pick'] = d['brand'] if (sub_ok and d.get('brand') in TREE[d['category']]['subs'][d['subcategory']]['brands']) else PH
+                ss.det_key = det_key
+            except Exception as e:
+                ss.job = None
+                ss.ingest_err = str(e)
+        if ss.get('ingest_err'):
+            st.error(ss['ingest_err'])
+        elif ss.get('job'):
+            job = ss['job']
+            st.caption(f'Prepared **{len(job.pages)}** page(s) · job `{job.job_id}`')
+            with st.expander('Prepared pages (page order & sources)'):
+                st.dataframe(
+                    pd.DataFrame([{'page': p.index, 'file': p.source_file, 'type': p.source_type, 'location': p.source_ref} for p in job.pages]),
+                    use_container_width=True, hide_index=True,
+                )
+                for jn in job.notes:
+                    st.caption('• ' + jn)
+        if ss.get('det') and not ss.get('ingest_err'):
+            st.info('🔎 ' + ss.det.get('how', '') + '  Please confirm the fields.')
+    else:
+        ss.job = None
+    brand_name = st.text_input('Brand name on the products', key='f_brand_name')
+    product_name = st.text_input('Product type (used in titles)', key='f_product_name')
+with c2:
+    cat = st.selectbox('Category', [PH] + sorted(TREE), key='f_cat')
+    subs = {k: v for k, v in TREE[cat]['subs'].items() if v['brands']} if cat != PH else {}
+    if cat != PH and not subs:
+        st.warning('This category has no subcategory with brands yet. Add a brand in the seller portal first.')
+    sub = st.selectbox('Subcategory', [PH] + sorted(subs), key='f_sub', disabled=cat == PH)
+    brands = subs[sub]['brands'] if sub != PH and sub in subs else {}
+    brand_pick = st.selectbox('Brand (as listed in the portal)', [PH] + sorted(brands), key='f_brand_pick', disabled=not brands)
+    d1, d2 = st.columns(2)
+    default_stock = d1.number_input('Default stock', min_value=1, value=100)
+    default_price = d2.number_input('Price (₹) if the file has none', min_value=0.0, value=0.0,
+                                    help='Used for every product without its own price. You can edit each price below.')
+job_ready = bool(ss.get('job')) and not ss.get('ingest_err')
+chosen = bool(job_ready and brand_name and product_name and cat != PH and sub != PH and brand_pick != PH)
+if inputs and job_ready and not chosen:
+    st.caption('Fill every field (category, subcategory and brand included) to continue.')
+
+m1, m2 = st.columns([2, 1])
+read_mode = m1.radio(
+    'How should the catalogue be read?',
+    reader_options.READER_CHOICES,
+    index=0,
+    help='Smart AI Reader works across catalogue layouts and formats using the configured AI helper. Fast Reader is a PDF-only shortcut.',
+)
+page_range = m2.text_input('Pages to read (optional)', placeholder='e.g. 3-20', help='Leave empty for all prepared pages.')
+if job_ready and len(ss.job.pages) > 25 and reader_options.selected_reader(read_mode) == 'smart':
+    st.info('Large catalogue? Read pages in batches of about 25 (for example, 1-25, then 26-50). '
+            'Completed page results are cached, but keep this tab open until the current batch finishes; '
+            'refreshing or closing it can interrupt the active request.')
+
+def parse_pages(txt):
+    out = []
+    for part in re.split(r'[,\s]+', txt.strip()):
+        if re.fullmatch(r'\d+-\d+', part): a_, b_ = map(int, part.split('-')); out += list(range(a_, b_ + 1))
+        elif part.isdigit(): out.append(int(part))
+    return out or None
+
+if st.button('Read the catalogue', type='primary', disabled=not chosen):
+    job = ss['job']
+    out_dir = job.out_dir
+    ai_ready = ai_is_ready()
+    bar = st.progress(0.0, text='Loading the reader (first time takes a moment)…')
+    prods, notes, used = [], list(job.notes), ''
+    read_error = None
+    reader_choice = reader_options.selected_reader(read_mode)
+    if reader_choice == 'fast' and job.is_single_pdf and job.single_pdf_path:
+        import pdf_to_products as ptp
+        pdf_path = os.path.join(out_dir, job.single_pdf_path)
+        fprods, fnotes = ptp.convert(
+            pdf_path, out_dir, brand=brand_name, product_name=product_name, stock=int(default_stock),
+            progress=lambda i, n: bar.progress(i / n, text=f'Fast reader: page {i} of {n}…'))
+        prods = fprods
+        notes.extend(fnotes)
+        used = 'fast reader'
+        for p in prods:
+            p['price'] = default_price or None
+            p['source_file'] = job.pages[0].source_file if job.pages else os.path.basename(pdf_path)
+            p['source_ref'] = f"Page {p.get('source_page', '')}"
+    elif reader_choice == 'fast':
+        read_error = 'Fast Reader only supports single-product-per-page PDFs. Select Smart AI Reader (Default) for this input.'
+    else:
+        if not ai_ready:
+            read_error = ('Smart AI Reader is selected, but no AI helper is configured. Configure the existing AI helper '
+                          'in the sidebar, or explicitly select Fast Reader (Optional) for a supported PDF.')
+        else:
+            import smart_reader
+            prods, snotes, ai_error = reader_options.call_smart_reader(
+                smart_reader.read_pages,
+                job=job, out_dir=out_dir, provider=ai_provider_name(), base_url=ai_base,
+                key=ai_key, model=ai_model or None, brand=brand_name, product_name=product_name,
+                stock=int(default_stock), default_price=default_price or None, pages=parse_pages(page_range),
+                progress=lambda i, n, pn: bar.progress(i / n, text=f'AI is reading page {pn} ({i} of {n})…'))
+            if ai_error:
+                read_error = f'Smart AI Reader failed: {ai_error}. No automatic Fast Reader fallback was used; select Fast Reader (Optional) to try it manually.'
+            else:
+                notes.extend(snotes)
+                used = 'smart AI reader'
+    if read_error:
+        st.error(read_error)
+    for p in prods:
+        p['catalog'] = {'category': TREE[cat]['id'], 'subcategory': subs[sub]['id'], 'brand': brands[brand_pick]}
+        p['include'] = True
+    if prods:
+        json.dump(prods, open(os.path.join(out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+    ss.products, ss.notes, ss.out_dir, ss.used_reader = prods, notes, out_dir, used
+    ss.read_error = read_error
+    ss.read_done = True
+    bar.empty()
+
+# ------------------------------------------------------------------ step 2: review table
+if ss.get('read_done') and not ss.products:
+    if any('AI could not read' in n for n in ss.notes):
+        st.error('AI could not read one or more catalogue pages due to provider timeouts or overload. '
+                 'Successful pages are cached — click Read the catalogue again to retry the failed pages.')
+    else:
+        st.error('No products were found in this catalogue, so there is nothing to check in Step 2. '
+                 'This tool looks for sellable products with a product code. '
+                 'See why pages were skipped below.')
+    for n in ss.notes[:15]:
+        st.write('•', n)
+
+if ss.products:
+    st.header('Step 2 · Check and correct')
+    st.success(f'Found {len(ss.products)} products using the {ss.get("used_reader", "reader")}' + (f' · {len(ss.notes)} notes' if ss.notes else ''))
+    with st.expander('💰 Fill prices from the supplier price list (Excel / CSV / PDF / Image)'):
+        pl_file = st.file_uploader(
+            'Price list with product codes and prices',
+            type=['xlsx', 'xls', 'csv', 'pdf', 'png', 'jpg', 'jpeg', 'webp'],
+            key='pl_file',
+        )
+        if pl_file and st.button('Match prices by product code'):
+            import price_list
+            ss.pop('pl_review', None)
+            ss.pop('pl_entries', None)
+            try:
+                entries = price_list.extract_entries(pl_file)
+                ss['pl_review'] = price_list.match_price_list(ss.products, entries)
+                ss['pl_entries'] = entries
+                ss.pop('pl_report', None)
+            except Exception as e:
+                st.error(f'Could not use this file: {e}')
+        rev = ss.get('pl_review')
+        extracted_entries = ss.get('pl_entries', [])
+        if rev:
+            import price_list
+            import product_codes
+            for proposal in rev.get('proposals', []):
+                if proposal.get('status') != 'ambiguous':
+                    continue
+                options = ['— select the correct supplier code —'] + proposal.get('candidates', [])
+                selected_code = st.selectbox(
+                    f"Ambiguous match for {proposal.get('catalogue_code', proposal.get('sku'))}",
+                    options,
+                    key=f"pl_ambiguous_{proposal.get('sku')}",
+                )
+                if selected_code == options[0]:
+                    continue
+                selected_norm = product_codes.normalize_product_code(selected_code)
+                candidate_entries = [
+                    entry for entry in rev.get('entries', [])
+                    if (entry.get('norm_code') or product_codes.normalize_product_code(entry.get('raw_code', ''))) == selected_norm
+                ]
+                valid_prices = {entry.get('price') for entry in candidate_entries if entry.get('price') is not None}
+                if len(valid_prices) != 1 or not candidate_entries:
+                    st.warning(f'{selected_code} has duplicate or invalid supplier prices and cannot be auto-resolved.')
+                    continue
+                entry = next((entry for entry in candidate_entries if entry.get('price') is not None), candidate_entries[0])
+                proposal.update({
+                    'matched_sku': entry.get('raw_code', selected_code),
+                    'proposed_price': entry.get('price'),
+                    'match_type': 'fuzzy (manually resolved)',
+                    'status': 'needs_confirmation',
+                    'source': entry.get('source', ''),
+                    'source_file': entry.get('source_file', ''),
+                    'source_location': entry.get('source_location', entry.get('source', '')),
+                    'source_code': entry.get('raw_code', selected_code),
+                    'normalized_source_code': selected_norm,
+                    'entry': entry,
+                    'candidates': [selected_code],
+                })
+        if extracted_entries:
+            duplicate_codes = {
+                code for code, count in pd.Series(
+                    [entry.get('norm_code', '') for entry in extracted_entries if entry.get('norm_code')]
+                ).value_counts().items() if count > 1
+            }
+            st.caption('Extracted supplier rows (duplicates and unreadable rows are retained for review).')
+            st.dataframe(pd.DataFrame([{
+                'source code': entry.get('raw_code', ''),
+                'normalized code': entry.get('norm_code', ''),
+                'extracted price': entry.get('raw_price', ''),
+                'valid price (₹)': entry.get('price'),
+                'source file': entry.get('source_file', ''),
+                'page / sheet / row': entry.get('source', ''),
+                'duplicate': entry.get('norm_code', '') in duplicate_codes if entry.get('norm_code') else False,
+                'issue': entry.get('extraction_error', ''),
+            } for entry in extracted_entries]), use_container_width=True, hide_index=True)
+        if rev and rev.get('proposals'):
+            st.caption('Review every proposed match. No price is pre-confirmed; tick only valid prices you approve. Existing catalogue or confirmed prices are preserved.')
+            rev_rows = [{
+                'confirm': False,
+                'sku': pr['sku'],
+                'catalogue code': pr.get('catalogue_code', pr.get('model', '')),
+                'normalized catalogue code': pr.get('normalized_catalogue_code', ''),
+                'matched_sku': pr.get('matched_sku', ''),
+                'normalized source code': pr.get('normalized_source_code', ''),
+                'proposed_price': pr['proposed_price'],
+                'match_type': pr['match_type'],
+                'status': pr['status'],
+                'source file': pr.get('source_file', ''),
+                'source location': pr.get('source_location', pr.get('source', '')),
+                'existing price': next((p.get('price') for p in ss.products if p.get('sku') == pr['sku']), None),
+            } for pr in rev['proposals']]
+            edited_rev = st.data_editor(
+                pd.DataFrame(rev_rows),
+                use_container_width=True,
+                hide_index=True,
+                num_rows='fixed',
+                key='pl_rev_editor',
+                disabled=['sku', 'catalogue code', 'normalized catalogue code', 'matched_sku',
+                          'normalized source code', 'proposed_price', 'match_type', 'status',
+                          'source file', 'source location', 'existing price'],
+                column_config={
+                    'confirm': st.column_config.CheckboxColumn('confirm'),
+                    'proposed_price': st.column_config.NumberColumn('proposed price (₹)', min_value=0.01),
+                },
+            )
+            if st.button('Apply confirmed prices', type='primary'):
+                import price_list
+                for pr, (_, rr) in zip(rev['proposals'], edited_rev.iterrows()):
+                    pr['confirm'] = bool(rr['confirm'])
+                rep = price_list.apply_confirmed_proposals(ss.products, rev['proposals'])
+                json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                ss['pl_report'] = {
+                    'matched': rep['matched'],
+                    'skipped_existing': rep.get('skipped_existing', []),
+                    'unmatched': rev.get('unmatched', []),
+                }
+                ss.pop('pl_review', None)
+                ss.pop('pl_entries', None)
+                ss.table_v = ss.get('table_v', 0) + 1
+                st.rerun()
+        elif rev and not rev.get('proposals'):
+            st.warning('No matching product codes were found in this price list.')
+        if rev and rev.get('unmatched'):
+            st.warning('Unmatched catalogue product codes: ' + ', '.join(map(str, rev['unmatched'][:30])))
+        rep = ss.get('pl_report')
+        if rep:
+            st.success(f"Confirmed prices applied for {rep['matched']} products.")
+            if rep.get('skipped_existing'):
+                st.warning('Existing prices were preserved for: ' + ', '.join(rep['skipped_existing'][:30]))
+            if rep.get('unmatched'):
+                st.warning('No price found for: ' + ', '.join(map(str, rep['unmatched'][:30])))
+    if ss.notes:
+        with st.expander('Pages that were skipped (covers, info pages, photos)'):
+            for n in ss.notes:
+                st.write('•', n)
+    def _webinfo(p):
+        w = p.get('web') or {}
+        if not w.get('price'):
+            return w.get('note', '') if w else ''
+        rng = f"₹{w['low']:g}-{w['high']:g}, " if w['low'] != w['high'] else ''
+        return f"{w['tier']}: {rng}{w['n']} source(s) {(w.get('sources') or [''])[0]}"
+    rows = [{'include': p.get('include', True), 'sku': p['sku'], 'title': p['title'],
+             'colour': p['specs'].get('Colour', ''), 'price': p.get('price'), 'stock': p.get('stock', 100),
+             'features': '; '.join(p.get('features', [])), 'description': p['description'],
+             'price from': p.get('price_source', ''),
+             'web price': (p.get('web') or {}).get('price'),
+             'web info': _webinfo(p), 'page': p.get('source_page', ''),
+             'source': f"{p.get('source_file', '')} ({p.get('source_ref', '')})".strip(' ()'),
+             'check': '⚠ check code' if p.get('confidence') == 'check' else ''} for p in ss.products]
+    with st.expander('🌐 Look up prices on the internet'):
+        st.caption('Searches the web for products that still have no real price. **Exact** = the brand and product code were found next to a price. '
+                   '**Market** = similar listings of the same size (a rough guide only). Nothing is applied until you press the second button.')
+        use_market = st.checkbox('Also estimate from similar listings when there is no exact match', value=True)
+        if st.button('Search the web for missing prices'):
+            import web_price
+            bar = st.progress(0.0, text='Searching…')
+            todo_n = web_price.lookup_all(
+                ss.products, query_name=product_name, market=use_market,
+                cache_path=os.path.join(ss.out_dir, 'web_cache.json'),
+                progress=lambda i, n, sku: bar.progress(i / n, text=f'Searching the web for {sku} ({i} of {n}) - about 10 seconds each'))
+            json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+            bar.empty(); ss.table_v = ss.get('table_v', 0) + 1
+            if not todo_n:
+                st.info('Every product already has a price from the PDF or the price list.')
+            st.rerun()
+        found = [p for p in ss.products if (p.get('web') or {}).get('price')]
+        if any('web' in p for p in ss.products):
+            import web_price
+            ex = sum(1 for p in found if p['web']['tier'] == 'exact'); mk = sum(1 for p in found if p['web']['tier'] == 'market')
+            st.write(f'Results: **{ex} exact**, **{mk} market estimates**, {len(ss.products) - len(found)} nothing found.')
+            apply_market = st.checkbox('Include market estimates in review table (rough guess - requires confirmation)', value=False)
+            web_props = web_price.build_web_proposals(ss.products, use_market=apply_market)
+            if web_props:
+                st.caption('Review internet prices and tick **confirm** to apply. Uncertain/market results are never applied automatically.')
+                w_rows = [{
+                    'confirm': bool(pr['confirm']),
+                    'sku': pr['sku'],
+                    'title': pr['title'],
+                    'proposed_price': pr['proposed_price'],
+                    'tier': pr['tier'],
+                    'low': pr['low'],
+                    'high': pr['high'],
+                    'n': pr['n'],
+                    'sources': ' | '.join(pr['sources']),
+                    'confidence': pr['confidence'],
+                } for pr in web_props]
+                edited_web = st.data_editor(
+                    pd.DataFrame(w_rows),
+                    use_container_width=True,
+                    hide_index=True,
+                    num_rows='fixed',
+                    key='web_rev_editor',
+                    disabled=['sku', 'title', 'tier', 'low', 'high', 'n', 'sources', 'confidence'],
+                    column_config={
+                        'confirm': st.column_config.CheckboxColumn('confirm'),
+                        'proposed_price': st.column_config.NumberColumn('proposed price (₹)', min_value=0.01),
+                    },
+                )
+                if st.button('Apply confirmed web prices'):
+                    for pr, (_, wr) in zip(web_props, edited_web.iterrows()):
+                        pr['confirm'] = bool(wr['confirm'])
+                        pr['proposed_price'] = None if pd.isna(wr['proposed_price']) else float(wr['proposed_price'])
+                    n_set = web_price.apply_confirmed_web_proposals(ss.products, web_props)
+                    json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                    ss.table_v = ss.get('table_v', 0) + 1
+                    st.success(f'{n_set} confirmed web prices applied.')
+                    st.rerun()
+    ss.setdefault('table_v', 0)
+    if ai_provider != 'Off':
+        ready = ai_is_ready()
+        if st.button('✨ Fill colour, pattern, features & description with AI', disabled=not ready):
+            import ai_assist
+            bar = st.progress(0.0, text='Asking the AI…')
+            try:
+                probs = ai_assist.fill_products(
+                    ss.products, ss.out_dir, ai_provider_name(), base_url=ai_base,
+                    key=ai_key, model=ai_model or None,
+                    on_progress=lambda i, n, sku: bar.progress(i / n, text=f'AI is looking at {sku} ({i} of {n})…'))
+                json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                ss.ai_problems = probs
+                ss.table_v += 1
+                bar.empty()
+                st.rerun()
+            except Exception as e:
+                bar.empty(); st.error(f'AI helper failed: {e}')
+        for pr in ss.get('ai_problems', []):
+            st.warning('AI could not fill: ' + pr)
+        if any(p.get('ai_filled') for p in ss.products):
+            st.info('Values written by the AI are suggestions - please skim the table before uploading.')
+    st.caption('Untick a row to skip it. Fix colour names, titles, prices. Add verified features separated by ";".')
+    edited = st.data_editor(pd.DataFrame(rows), use_container_width=True, hide_index=True, num_rows='fixed',
+                            key=f'table_{ss.table_v}',
+                            column_config={'price': st.column_config.NumberColumn('price (₹)', min_value=0),
+                                           'stock': st.column_config.NumberColumn(min_value=1, step=1)})
+
+    def apply_edits():
+        for p, (_, r) in zip(ss.products, edited.iterrows()):
+            p['include'] = bool(r['include'])
+            p['sku'] = str(r['sku']).strip()
+            p['title'] = str(r['title']).strip()
+            p['specs']['Colour'] = str(r['colour']).strip()
+            p['price'] = None if pd.isna(r['price']) or r['price'] == 0 else float(r['price'])
+            p['stock'] = int(r['stock']) if not pd.isna(r['stock']) else 100
+            p['features'] = [f.strip() for f in str(r['features']).split(';') if f.strip()]
+            p['description'] = str(r['description']).strip()
+        json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+
+    with st.expander('Product pictures'):
+        import image_tools as imt
+        from PIL import Image
+
+        cols = st.columns(6)
+        for i, p in enumerate(ss.products):
+            imt.ensure_original(ss.out_dir, p)
+            ip = imt.active_image_path(ss.out_dir, p)
+            if ip and os.path.exists(ip):
+                cols[i % 6].image(ip, caption=p['sku'])
+
+        st.subheader('Product Image Editor')
+        choices = [f"{p['sku']} · {p['title']}" for p in ss.products if p.get('images')]
+        if choices:
+            selected = st.selectbox('Select product', choices, key='image_editor_product')
+            p = ss.products[choices.index(selected)]
+            imt.ensure_original(ss.out_dir, p)
+            original = imt.original_image_path(ss.out_dir, p)
+            if not original or not os.path.isfile(original):
+                st.warning('No original image is available for this product.')
+            else:
+                editor_key = imt.safe_sku(p['sku'])
+                for side in ('left', 'right', 'top', 'bottom'):
+                    ss.setdefault(f'image_crop_{editor_key}_{side}', 0)
+                lc = st.columns(4)
+                left = lc[0].slider('Left', 0, 45, ss[f'image_crop_{editor_key}_left'], 1, key=f'left_{editor_key}')
+                right = lc[1].slider('Right', 0, 45, ss[f'image_crop_{editor_key}_right'], 1, key=f'right_{editor_key}')
+                top = lc[2].slider('Top', 0, 45, ss[f'image_crop_{editor_key}_top'], 1, key=f'top_{editor_key}')
+                bottom = lc[3].slider('Bottom', 0, 45, ss[f'image_crop_{editor_key}_bottom'], 1, key=f'bottom_{editor_key}')
+                for side, value in (('left', left), ('right', right), ('top', top), ('bottom', bottom)):
+                    ss[f'image_crop_{editor_key}_{side}'] = value
+
+                with Image.open(original) as source:
+                    source = source.convert('RGB')
+                    W, H = source.size
+                    box = imt.validate_crop(source, (
+                        int(W * left / 100), int(H * top / 100),
+                        int(W * (100 - right) / 100), int(H * (100 - bottom) / 100),
+                    ))
+                    preview = source.crop(box).copy() if box else source.copy()
+                preview.thumbnail((900, 700), Image.LANCZOS)
+
+                pc1, pc2 = st.columns(2)
+                pc1.image(preview, caption='Crop preview', use_container_width=True)
+                active = imt.active_image_path(ss.out_dir, p)
+                if active and os.path.isfile(active):
+                    pc2.image(active, caption='Active image', use_container_width=True)
+
+                b1, b2, b3, b4 = st.columns(4)
+                if b1.button('Apply crop', key=f'apply_crop_{editor_key}', use_container_width=True):
+                    try:
+                        cropped = source.crop(box) if box else source.copy()
+                        edited = imt.edited_image_path(ss.out_dir, p, 'crop')
+                        cropped.save(edited)
+                        imt.set_active_image(ss.out_dir, p, edited)
+                        json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                        st.success('Crop applied.')
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f'Could not apply crop: {e}')
+                if b2.button('Remove background', key=f'remove_bg_{editor_key}', use_container_width=True):
+                    try:
+                        cropped = source.crop(box) if box else source.copy()
+                        result = imt.remove_background(cropped)
+                        if result is None:
+                            st.warning('Background removal was unsuccessful. The original remains active.')
+                        else:
+                            result = imt.trim_transparency(result)
+                            edited = imt.edited_image_path(ss.out_dir, p, 'nobg')
+                            result.save(edited)
+                            imt.set_active_image(ss.out_dir, p, edited)
+                            json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                            st.success('Background removed and saved as a transparent PNG.')
+                            st.rerun()
+                    except Exception as e:
+                        st.warning(f'Background removal failed safely: {e}')
+                if b3.button('Reset crop', key=f'reset_crop_{editor_key}', use_container_width=True):
+                    for side in ('left', 'right', 'top', 'bottom'):
+                        ss[f'{side}_{editor_key}'] = 0
+                        ss[f'image_crop_{editor_key}_{side}'] = 0
+                    st.rerun()
+                if b4.button('Restore original', key=f'restore_{editor_key}', use_container_width=True):
+                    if imt.restore_original(ss.out_dir, p):
+                        json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                        st.success('Original image restored.')
+                        st.rerun()
+
+    # -------------------------------------------------------------- step 3: extra images
+    st.header('Step 3 · Extra images (specifications + in a room)')
+    room_files = [f for f in os.listdir(ROOMS) if f.lower().endswith(('.jpg', '.jpeg', '.png')) and 'mask' not in f.lower()] \
+        if os.path.isdir(ROOMS) else []
+    st.write(f'Room photos found: **{len(room_files)}** (put photos + their .json in the `rooms` folder; see README).')
+    want_info = st.checkbox('Specifications image', value=True)
+    want_room = st.checkbox('Product-in-room image', value=bool(room_files), disabled=not room_files)
+    if st.button('Create the extra images'):
+        apply_edits()
+        import make_images as mi
+        mi.add_extra_images(ss.products, ss.out_dir, rooms_dir=ROOMS, info=want_info, room=want_room)
+        json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+        st.success('Done.')
+    shown = [p for p in ss.products if len(p['images']) > 1]
+    if shown:
+        p = shown[0]
+        cols = st.columns(len(p['images']))
+        for c, im in zip(cols, p['images']):
+            c.image(os.path.join(ss.out_dir, im), caption=im)
+
+    # -------------------------------------------------------------- step 4: upload
+    st.header('Step 4 · Upload to the seller portal')
+    import uploader as _uploader
+    review_products = []
+    for product, (_, row) in zip(ss.products, edited.iterrows()):
+        review_product = dict(product)
+        review_product['include'] = bool(row['include'])
+        review_product['price'] = (
+            None if pd.isna(row['price']) or row['price'] == 0 else float(row['price'])
+        )
+        review_products.append(review_product)
+    blocked_prices = _uploader.validate_upload_prices(review_products)
+    if blocked_prices:
+        st.error('Upload blocked — every included product needs a valid price (> ₹0); unconfirmed supplier prices are not allowed: ' +
+                 '; '.join(_uploader.format_upload_price_errors(ss.products)[:20]))
+    st.write('**First do a test run.** It fills the form and takes a screenshot, but creates nothing.')
+    mode = st.radio('Mode', ['Test run (nothing is created)', 'Create products for real'], horizontal=True)
+    ok = st.checkbox('I checked the test screenshots') if mode.startswith('Create') else True
+    products_without_price_sources = _uploader.products_missing_price_source(review_products)
+    needs_price_confirmation = mode.startswith('Create') and bool(products_without_price_sources)
+    confirm_prices = False
+    if needs_price_confirmation:
+        missing_codes = [
+            f"{product.get('sku', 'UNKNOWN')} [{_uploader._product_code(product)}]"
+            for product in products_without_price_sources
+        ]
+        confirmation_basis = json.dumps(
+            [(product.get('sku'), product.get('price')) for product in products_without_price_sources],
+            sort_keys=True, default=str,
+        )
+        confirmation_key = 'confirm_unattributed_prices_' + hashlib.sha256(
+            confirmation_basis.encode('utf-8')
+        ).hexdigest()[:12]
+        st.warning(
+            'These included products have no recorded price source: ' + '; '.join(missing_codes[:20]) +
+            '. Confirm their prices explicitly before a real upload.'
+        )
+        confirm_prices = st.checkbox('I confirm these prices are correct', key=confirmation_key)
+    source_confirmation_missing = needs_price_confirmation and not confirm_prices
+    if st.button(
+        'Start', type='primary',
+        disabled=not (ok and not blocked_prices and not source_confirmation_missing),
+    ):
+        apply_edits()
+        blocked_after = _uploader.validate_upload_prices(ss.products)
+        if blocked_after:
+            st.error('Upload blocked: ' + '; '.join(_uploader.format_upload_price_errors(ss.products)[:20]))
+            st.stop()
+        missing_sources_after = _uploader.products_missing_price_source(ss.products)
+        if mode.startswith('Create') and missing_sources_after and not confirm_prices:
+            missing_codes = [
+                f"{product.get('sku', 'UNKNOWN')} [{_uploader._product_code(product)}]"
+                for product in missing_sources_after
+            ]
+            st.error('Real upload blocked until you confirm prices without a recorded source: ' +
+                     '; '.join(missing_codes[:20]))
+            st.stop()
+        seller_auth.validate_seller_path(WORK, sess.seller_id, ss.out_dir)
+        tmp_auth = seller_auth.decrypt_storage_state_to_temp(sess)
+        try:
+            env = dict(os.environ, SELLER_EMAIL=sess.email, SELLER_PASSWORD='', PYTHONIOENCODING='utf-8')
+            cmd = [sys.executable, os.path.join(HERE, 'uploader.py'), ss.out_dir, '--auth-file', tmp_auth, '--headless']
+            if mode.startswith('Create'):
+                cmd.append('--live')
+                if confirm_prices:
+                    cmd.append('--confirm-prices')
+            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8')
+            bar, box, results = st.progress(0.0, text='Starting browser…'), st.empty(), []
+            for line in proc.stdout:
+                line = line.strip()
+                if line.startswith('RESULT|'):
+                    _, i, n, sku, status = line.split('|', 4)
+                    results.append({'SKU': sku, 'Status': status})
+                    bar.progress(int(i) / int(n), text=f'{i} of {n}')
+                    box.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
+                elif line.startswith('FATAL|'):
+                    st.error(line[6:])
+            proc.wait()
+            bar.empty()
+        finally:
+            if os.path.exists(tmp_auth):
+                try:
+                    os.remove(tmp_auth)
+                except OSError:
+                    pass
+        counts = _uploader.count_upload_statuses(results)
+        if counts['created']:
+            st.success(
+                f"{counts['created']} product(s) created in the background. "
+                'New items show "Pending Admin Approval" in HinchMart.'
+            )
+        if counts['errors']:
+            st.error(
+                f"Upload errors: {counts['errors']}. For errors after submitting, check the seller portal "
+                "Products list before rerunning those items."
+            )
+        if counts['form_stayed_open']:
+            st.warning(
+                f"{counts['form_stayed_open']} result(s) are uncertain because the form stayed open. "
+                "Check the seller portal Products list before rerunning these items."
+            )
+        if counts['log_write_failures']:
+            st.warning(
+                f"Could not write results.csv for {counts['log_write_failures']} result(s). "
+                "The portal action may still have succeeded; check the seller portal Products list before rerunning."
+            )
+        if not counts['created'] and not counts['errors'] and not counts['form_stayed_open']:
+            if counts['dry_runs']:
+                st.info(f"Test run finished: {counts['dry_runs']} form(s) checked; no products were created.")
+            elif counts['skipped']:
+                st.info(f"No new products created; {counts['skipped']} product(s) were skipped.")
+        shots = os.path.join(ss.out_dir, 'shots')
+        if os.path.isdir(shots):
+            with st.expander('Screenshots of the filled forms'):
+                for f in sorted(os.listdir(shots))[:12]:
+                    st.image(os.path.join(shots, f), caption=f)

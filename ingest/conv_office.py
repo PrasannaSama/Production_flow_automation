@@ -1,0 +1,514 @@
+"""Office ingest adapter: DOC/DOCX/PPT/PPTX via LibreOffice -> MS Office COM -> pure-Python fallback."""
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from docx import Document as DocxDocument
+from docx.oxml.table import CT_Tbl
+from docx.oxml.text.paragraph import CT_P
+from docx.table import Table as DocxTable
+from docx.text.paragraph import Paragraph as DocxParagraph
+from PIL import Image, ImageDraw
+from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+from .conv_pdf import ingest_pdf
+from .limits import DEFAULT_LIMITS, IngestError, Limits
+from .pages import Page, sha256_file
+from .render import draw_page_header, load_font, save_png, wrap_text
+from .safe_zip import check_ooxml_zip
+
+_OFFICE_LOCK = threading.Lock()
+
+
+def find_soffice() -> str | None:
+    found = shutil.which('soffice') or shutil.which('libreoffice')
+    if found:
+        return found
+    for cand in (
+        r'C:\Program Files\LibreOffice\program\soffice.exe',
+        r'C:\Program Files (x86)\LibreOffice\program\soffice.exe',
+    ):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+def _convert_libreoffice(src_path: str, pdf_out_dir: str, limits: Limits) -> str:
+    soffice = find_soffice()
+    if not soffice:
+        raise RuntimeError('LibreOffice not installed')
+    os.makedirs(pdf_out_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory() as prof_dir, _OFFICE_LOCK:
+        prof_uri = 'file:///' + prof_dir.replace('\\', '/').lstrip('/')
+        cmd = [
+            soffice,
+            f'-env:UserInstallation={prof_uri}',
+            '--headless', '--norestore', '--nolockcheck', '--nofirststartwizard',
+            '--convert-to', 'pdf',
+            '--outdir', pdf_out_dir,
+            os.path.abspath(src_path),
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            _, stderr = proc.communicate(timeout=limits.office_timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise IngestError(f'LibreOffice timed out after {limits.office_timeout:.0f}s converting "{os.path.basename(src_path)}".')
+        if proc.returncode != 0:
+            raise RuntimeError(f'LibreOffice exit {proc.returncode}: {stderr.decode("utf-8", "ignore")[:200]}')
+
+    stem = os.path.splitext(os.path.basename(src_path))[0]
+    pdf_path = os.path.join(pdf_out_dir, f'{stem}.pdf')
+    if not os.path.exists(pdf_path):
+        pdfs = [f for f in os.listdir(pdf_out_dir) if f.lower().endswith('.pdf')]
+        if not pdfs:
+            raise RuntimeError('LibreOffice did not produce a PDF.')
+        pdf_path = os.path.join(pdf_out_dir, pdfs[0])
+    return pdf_path
+
+
+def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: Limits) -> str:
+    if sys.platform != 'win32':
+        raise RuntimeError('MS Office COM only available on Windows')
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError as e:
+        raise RuntimeError(f'pywin32 not installed: {e}') from e
+
+    os.makedirs(os.path.dirname(os.path.abspath(pdf_out_path)), exist_ok=True)
+    abs_src = os.path.abspath(src_path)
+    abs_pdf = os.path.abspath(pdf_out_path)
+
+    with _OFFICE_LOCK:
+        pythoncom.CoInitialize()
+        app = None
+        doc = None
+        timed_out = threading.Event()
+
+        def _watchdog():
+            timed_out.set()
+
+        timer = threading.Timer(limits.office_timeout, _watchdog)
+        timer.daemon = True
+        timer.start()
+        try:
+            if kind in ('doc', 'docx'):
+                app = win32com.client.DispatchEx('Word.Application')
+                app.Visible = False
+                app.DisplayAlerts = 0
+                try:
+                    app.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+                except Exception:
+                    pass
+                doc = app.Documents.Open(
+                    abs_src,
+                    ConfirmConversions=False,
+                    ReadOnly=True,
+                    AddToRecentFiles=False,
+                    NoEncodingDialog=True,
+                    OpenAndRepair=False,
+                )
+                if timed_out.is_set():
+                    raise IngestError('Word conversion timed out.')
+                doc.ExportAsFixedFormat(abs_pdf, 17)  # wdExportFormatPDF
+            elif kind in ('ppt', 'pptx'):
+                app = win32com.client.DispatchEx('PowerPoint.Application')
+                try:
+                    app.AutomationSecurity = 3
+                except Exception:
+                    pass
+                doc = app.Presentations.Open(abs_src, ReadOnly=True, Untitled=True, WithWindow=False)
+                if timed_out.is_set():
+                    raise IngestError('PowerPoint conversion timed out.')
+                doc.SaveAs(abs_pdf, 32)  # ppSaveAsPDF
+            else:
+                raise RuntimeError(f'Unsupported COM kind: {kind}')
+        finally:
+            timer.cancel()
+            try:
+                if doc is not None:
+                    doc.Close(SaveChanges=False) if kind in ('doc', 'docx') else doc.Close()
+            except Exception:
+                pass
+            try:
+                if app is not None:
+                    app.Quit()
+            except Exception:
+                pass
+            pythoncom.CoUninitialize()
+
+    if not os.path.exists(abs_pdf):
+        raise RuntimeError('Microsoft Office did not produce a PDF.')
+    return abs_pdf
+
+
+# --------------------------------------------------------------------------- Pure-Python DOCX fallback
+def _extract_docx_images_from_xml(el, part, limits: Limits) -> list[Image.Image]:
+    imgs: list[Image.Image] = []
+    r_ns = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    a_ns = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    for blip in el.iter(f'{{{a_ns}}}blip'):
+        rid = blip.attrib.get(f'{{{r_ns}}}embed')
+        if not rid or rid not in part.related_parts:
+            continue
+        try:
+            blob = part.related_parts[rid].blob
+            old_max = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = limits.max_image_pixels
+            try:
+                im = Image.open(io.BytesIO(blob))
+                im.load()
+                if im.mode in ('RGBA', 'LA', 'PA'):
+                    rgba = im.convert('RGBA')
+                    bg = Image.new('RGB', rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    im = bg
+                elif im.mode != 'RGB':
+                    im = im.convert('RGB')
+                imgs.append(im)
+            finally:
+                Image.MAX_IMAGE_PIXELS = old_max
+        except Exception:
+            continue
+    return imgs
+
+
+def _render_docx_fallback(
+    src_path: str,
+    source_name: str,
+    out_dir: str,
+    start_index: int,
+    limits: Limits,
+    max_pages_budget: int | None = None,
+) -> tuple[list[Page], list[str]]:
+    doc = DocxDocument(src_path)
+    W, H = 1654, 2339  # A4 @ 200 DPI
+    margin = 72
+    avail_w = W - 2 * margin
+    header_h = 76
+    bottom_limit = H - 64
+
+    f_h1 = load_font(34, bold=True)
+    f_p = load_font(22, bold=False)
+    f_tbl = load_font(19, bold=False)
+    f_tbl_b = load_font(19, bold=True)
+
+    pages: list[Page] = []
+    budget = max_pages_budget if max_pages_budget is not None else limits.max_pages
+
+    def new_canvas(pn: int):
+        c = Image.new('RGB', (W, H), (255, 255, 255))
+        d = ImageDraw.Draw(c)
+        draw_page_header(d, W, source_name, f'Word document  ·  Page {pn}', header_h=header_h)
+        return c, d, header_h + 28, []
+
+    pn = 1
+    canvas, draw, y, txt_lines = new_canvas(pn)
+
+    def flush_page():
+        nonlocal pn, canvas, draw, y, txt_lines
+        if len(pages) >= budget:
+            raise IngestError(f'"{source_name}" exceeds page budget ({budget} pages).')
+        idx = start_index + len(pages)
+        rel_img = f'normalized/{idx:04d}.png'
+        rel_txt = f'text/{idx:04d}.txt'
+        abs_img = os.path.join(out_dir, rel_img)
+        abs_txt = os.path.join(out_dir, rel_txt)
+        save_png(canvas, abs_img)
+        os.makedirs(os.path.dirname(abs_txt), exist_ok=True)
+        with open(abs_txt, 'w', encoding='utf8') as tf:
+            tf.write('\n'.join(txt_lines))
+        pages.append(Page(
+            index=idx,
+            kind='office',
+            source_file=source_name,
+            source_type='docx',
+            source_ref=f'Page {pn}',
+            sha256=sha256_file(abs_img),
+            image_path=rel_img,
+            text_path=rel_txt,
+            text_src='extracted',
+        ))
+        pn += 1
+        canvas, draw, y, txt_lines = new_canvas(pn)
+
+    has_content = False
+    for child in doc.element.body.iterchildren():
+        if isinstance(child, CT_P):
+            para = DocxParagraph(child, doc)
+            text = para.text.strip()
+            imgs = _extract_docx_images_from_xml(child, doc.part, limits)
+            style_name = (para.style.name if para.style else '') or ''
+            is_heading = style_name.lower().startswith('heading')
+            font = f_h1 if is_heading else f_p
+            line_h = 42 if is_heading else 30
+
+            if text:
+                has_content = True
+                for line in wrap_text(text, font, avail_w, max_lines=40):
+                    if y + line_h > bottom_limit:
+                        flush_page()
+                    draw.text((margin, y), line, fill=(20, 24, 34), font=font)
+                    y += line_h
+                txt_lines.append(text)
+                y += 10
+
+            for im in imgs:
+                has_content = True
+                pic = im.copy()
+                pic.thumbnail((avail_w, 720), Image.Resampling.LANCZOS)
+                if y + pic.height + 16 > bottom_limit and y > header_h + 40:
+                    flush_page()
+                canvas.paste(pic, (margin + (avail_w - pic.width) // 2, y))
+                y += pic.height + 16
+
+        elif isinstance(child, CT_Tbl):
+            tbl = DocxTable(child, doc)
+            if not tbl.rows:
+                continue
+            has_content = True
+            n_cols = max(1, max(len(r.cells) for r in tbl.rows))
+            col_w = max(90, avail_w // n_cols)
+            for r_i, row in enumerate(tbl.rows):
+                row_texts = [c.text.strip() for c in row.cells]
+                row_imgs = [_extract_docx_images_from_xml(c._tc, doc.part, limits) for c in row.cells]
+                font = f_tbl_b if r_i == 0 else f_tbl
+                wrapped = [wrap_text(t, font, col_w - 12, max_lines=6) for t in row_texts]
+                rh = max(34, max((len(ls) for ls in wrapped), default=1) * 25 + 12)
+                for ims in row_imgs:
+                    if ims:
+                        rh = max(rh, min(180, ims[0].height) + 14)
+                if y + rh > bottom_limit and y > header_h + 40:
+                    flush_page()
+                bg = (236, 241, 250) if r_i == 0 else ((250, 251, 254) if r_i % 2 else (255, 255, 255))
+                draw.rectangle([margin, y, margin + col_w * n_cols, y + rh], fill=bg)
+                for c_i in range(len(row.cells)):
+                    cx = margin + c_i * col_w
+                    draw.rectangle([cx, y, cx + col_w, y + rh], outline=(195, 202, 216))
+                    cy = y + 6
+                    for ln in wrapped[c_i]:
+                        draw.text((cx + 6, cy), ln, fill=(24, 28, 38), font=font)
+                        cy += 25
+                    if row_imgs[c_i]:
+                        thumb = row_imgs[c_i][0].copy()
+                        thumb.thumbnail((col_w - 12, rh - 12), Image.Resampling.LANCZOS)
+                        canvas.paste(thumb, (cx + col_w - thumb.width - 6, y + 6))
+                line_txt = ' | '.join(t for t in row_texts if t)
+                if line_txt:
+                    txt_lines.append(line_txt)
+                y += rh
+            y += 14
+
+    if has_content or not pages:
+        flush_page()
+    return pages, [f'{source_name}: rendered with built-in DOCX fallback (install LibreOffice for exact Word formatting).']
+
+
+# --------------------------------------------------------------------------- Pure-Python PPTX fallback
+def _render_pptx_shape(shape, canvas: Image.Image, draw: ImageDraw.ImageDraw, sx: float, sy: float,
+                       ox: int, oy: int, limits: Limits, txt_lines: list[str]) -> None:
+    if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
+        for sub in shape.shapes:
+            _render_pptx_shape(sub, canvas, draw, sx, sy, ox, oy, limits, txt_lines)
+        return
+
+    x = ox + int((shape.left or 0) * sx)
+    y = oy + int((shape.top or 0) * sy)
+    w = max(20, int((shape.width or 0) * sx))
+    h = max(20, int((shape.height or 0) * sy))
+
+    if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+        try:
+            old_max = Image.MAX_IMAGE_PIXELS
+            Image.MAX_IMAGE_PIXELS = limits.max_image_pixels
+            try:
+                im = Image.open(io.BytesIO(shape.image.blob))
+                im.load()
+                if im.mode in ('RGBA', 'LA', 'PA'):
+                    rgba = im.convert('RGBA')
+                    bg = Image.new('RGB', rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    im = bg
+                elif im.mode != 'RGB':
+                    im = im.convert('RGB')
+            finally:
+                Image.MAX_IMAGE_PIXELS = old_max
+            im = im.resize((w, h), Image.Resampling.LANCZOS)
+            canvas.paste(im, (x, y))
+        except Exception:
+            pass
+        return
+
+    if getattr(shape, 'has_table', False):
+        tbl = shape.table
+        n_rows = len(tbl.rows)
+        n_cols = max(1, len(tbl.columns))
+        cw = max(40, w // n_cols)
+        rh = max(28, h // max(1, n_rows))
+        f_tbl = load_font(18, bold=False)
+        f_hdr = load_font(18, bold=True)
+        for r_i, row in enumerate(tbl.rows):
+            row_vals = []
+            for c_i, cell in enumerate(row.cells):
+                cx = x + c_i * cw
+                cy = y + r_i * rh
+                bg = (234, 240, 250) if r_i == 0 else (255, 255, 255)
+                draw.rectangle([cx, cy, cx + cw, cy + rh], fill=bg, outline=(190, 198, 214))
+                t = cell.text.strip()
+                row_vals.append(t)
+                font = f_hdr if r_i == 0 else f_tbl
+                ly = cy + 6
+                for ln in wrap_text(t, font, cw - 10, max_lines=3):
+                    draw.text((cx + 5, ly), ln, fill=(25, 30, 40), font=font)
+                    ly += 22
+            if any(row_vals):
+                txt_lines.append(' | '.join(v for v in row_vals if v))
+        return
+
+    if getattr(shape, 'has_text_frame', False):
+        t = shape.text_frame.text.strip()
+        if t:
+            txt_lines.append(t)
+            font = load_font(24 if h < 120 else 20, bold=(y < 220))
+            ly = y + 4
+            for ln in wrap_text(t, font, max(60, w - 8), max_lines=max(2, h // 26)):
+                if ly + 24 > y + h + 20:
+                    break
+                draw.text((x + 4, ly), ln, fill=(24, 28, 38), font=font)
+                ly += 26
+
+
+def _render_pptx_fallback(
+    src_path: str,
+    source_name: str,
+    out_dir: str,
+    start_index: int,
+    limits: Limits,
+    max_pages_budget: int | None = None,
+) -> tuple[list[Page], list[str]]:
+    prs = Presentation(src_path)
+    n_slides = len(prs.slides)
+    if n_slides == 0:
+        raise IngestError(f'Presentation "{source_name}" has 0 slides.')
+    budget = max_pages_budget if max_pages_budget is not None else limits.max_pages
+    if n_slides > budget:
+        raise IngestError(f'"{source_name}" has {n_slides} slides, exceeding limit of {budget}.')
+
+    W = 1920
+    header_h = 76
+    slide_w = float(prs.slide_width or 9144000)
+    slide_h = float(prs.slide_height or 6858000)
+    render_h = max(720, min(2000, int(W * (slide_h / slide_w))))
+    sx = W / slide_w
+    sy = render_h / slide_h
+
+    pages: list[Page] = []
+    for s_idx, slide in enumerate(prs.slides, 1):
+        canvas = Image.new('RGB', (W, header_h + render_h), (255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+        draw_page_header(draw, W, source_name, f'Slide {s_idx} of {n_slides}', header_h=header_h)
+        txt_lines: list[str] = []
+        shapes = sorted(slide.shapes, key=lambda sh: (int(sh.top or 0), int(sh.left or 0)))
+        for sh in shapes:
+            _render_pptx_shape(sh, canvas, draw, sx, sy, 0, header_h, limits, txt_lines)
+
+        idx = start_index + s_idx - 1
+        rel_img = f'normalized/{idx:04d}.png'
+        rel_txt = f'text/{idx:04d}.txt'
+        abs_img = os.path.join(out_dir, rel_img)
+        abs_txt = os.path.join(out_dir, rel_txt)
+        save_png(canvas, abs_img)
+        os.makedirs(os.path.dirname(abs_txt), exist_ok=True)
+        with open(abs_txt, 'w', encoding='utf8') as tf:
+            tf.write('\n'.join(txt_lines))
+        pages.append(Page(
+            index=idx,
+            kind='office',
+            source_file=source_name,
+            source_type='pptx',
+            source_ref=f'Slide {s_idx} of {n_slides}',
+            sha256=sha256_file(abs_img),
+            image_path=rel_img,
+            text_path=rel_txt,
+            text_src='extracted',
+        ))
+
+    return pages, [f'{source_name}: rendered with built-in PPTX fallback (install LibreOffice for exact PowerPoint formatting).']
+
+
+def ingest_office(
+    src_path: str,
+    source_name: str,
+    source_type: str,
+    out_dir: str,
+    start_index: int,
+    limits: Limits = DEFAULT_LIMITS,
+    max_pages_budget: int | None = None,
+    enable_com: bool = True,
+) -> tuple[list[Page], list[str]]:
+    if source_type in ('docx', 'pptx'):
+        check_ooxml_zip(src_path, limits)
+
+    conv_dir = os.path.join(out_dir, 'converted')
+    os.makedirs(conv_dir, exist_ok=True)
+    notes: list[str] = []
+
+    # Engine (a): LibreOffice headless
+    if find_soffice():
+        try:
+            pdf_path = _convert_libreoffice(src_path, conv_dir, limits)
+            pages, pnotes = ingest_pdf(
+                pdf_path, source_name, out_dir, start_index,
+                limits=limits, source_type=source_type, max_pages_budget=max_pages_budget,
+            )
+            label = 'Slide' if source_type in ('ppt', 'pptx') else 'Page'
+            for p in pages:
+                p.source_ref = f'{label} {p.pdf_page} of {len(pages)}'
+            return pages, pnotes
+        except IngestError:
+            raise
+        except Exception as e:
+            notes.append(f'{source_name}: LibreOffice conversion failed ({e}), trying fallback.')
+
+    # Engine (b): MS Office COM (Windows)
+    if enable_com and sys.platform == 'win32':
+        try:
+            pdf_out = os.path.join(conv_dir, f'office_{start_index:04d}.pdf')
+            pdf_path = _convert_ms_office_com(src_path, source_type, pdf_out, limits)
+            pages, pnotes = ingest_pdf(
+                pdf_path, source_name, out_dir, start_index,
+                limits=limits, source_type=source_type, max_pages_budget=max_pages_budget,
+            )
+            label = 'Slide' if source_type in ('ppt', 'pptx') else 'Page'
+            for p in pages:
+                p.source_ref = f'{label} {p.pdf_page} of {len(pages)}'
+            return pages, notes + pnotes
+        except IngestError:
+            raise
+        except Exception:
+            pass  # Fall through to pure-Python fallback or clear error for .doc/.ppt
+
+    # Engine (c): Pure-Python fallback (DOCX / PPTX only)
+    if source_type == 'docx':
+        pages, fnotes = _render_docx_fallback(
+            src_path, source_name, out_dir, start_index, limits, max_pages_budget=max_pages_budget
+        )
+        return pages, notes + fnotes
+    if source_type == 'pptx':
+        pages, fnotes = _render_pptx_fallback(
+            src_path, source_name, out_dir, start_index, limits, max_pages_budget=max_pages_budget
+        )
+        return pages, notes + fnotes
+
+    raise IngestError(
+        f'Legacy .{source_type} file "{source_name}" requires LibreOffice or Microsoft Office installed. '
+        f'Please save it as .{source_type}x or .pdf and upload again.'
+    )

@@ -1,0 +1,101 @@
+{
+ "products": [
+  {
+   "category": "",
+   "brand": "Acme",
+   "sku": "ACME-KS2311",
+   "title": "Acme Panel KS2311 - Red",
+   "price": 1250.0,
+   "price_source": "catalogue",
+   "unit": "Pieces",
+   "stock": 50,
+   "specs": {
+    "Model": "KS2311",
+    "Colour": "Red",
+    "Finish": "Matte"
+   },
+   "images": [
+    "images/KS2311.png"
+   ],
+   "original_image": "images/originals/KS2311.png",
+   "active_image": "images/KS2311.png",
+   "image_extraction_method": "embedded_pdf_image",
+   "detected_code": "KS2311",
+   "normalized_code": "KS2311",
+   "features": [
+    "Easy install"
+   ],
+   "description": "Acme Panel (KS2311). Colour: Red; Finish: Matte. Easy install.",
+   "source_page": 1,
+   "confidence": "verified"
+  },
+  {
+   "category": "",
+   "brand": "Acme",
+   "sku": "ACME-GL-3007",
+   "title": "Acme Panel GL-3007",
+   "price": 99.0,
+   "price_source": "",
+   "unit": "Pieces",
+   "stock": 50,
+   "specs": {
+    "Model": "GL-3007",
+    "Finish": "Matte"
+   },
+   "images": [
+    "images/GL-3007.png"
+   ],
+   "original_image": "images/originals/GL-3007.png",
+   "active_image": "images/GL-3007.png",
+   "image_extraction_method": "embedded_pdf_image",
+   "detected_code": "GL-3007",
+   "normalized_code": "GL3007",
+   "features": [
+    "Easy install"
+   ],
+   "description": "Acme Panel (GL-3007). Finish: Matte. Easy install.",
+   "source_page": 2,
+   "confidence": "verified"
+  },
+  {
+   "category": "",
+   "brand": "Acme",
+   "sku": "ACME-GL-3008",
+   "title": "Acme Panel GL-3008",
+   "price": 99.0,
+   "price_source": "",
+   "unit": "Pieces",
+   "stock": 50,
+   "specs": {
+    "Model": "GL-3008",
+    "Finish": "Matte"
+   },
+   "images": [
+    "images/GL-3008.png"
+   ],
+   "original_image": "images/originals/GL-3008.png",
+   "active_image": "images/GL-3008.png",
+   "image_extraction_method": "embedded_pdf_image",
+   "detected_code": "GL-3008",
+   "normalized_code": "GL3008",
+   "features": [
+    "Easy install"
+   ],
+   "description": "Acme Panel (GL-3008). Finish: Matte. Easy install.",
+   "source_page": 2,
+   "confidence": "verified"
+  }
+ ],
+ "notes": [],
+ "images": [
+  "GL-3007.png",
+  "GL-3008.png",
+  "KS2311.png",
+  "originals"
+ ],
+ "caches": [
+  "p001.json",
+  "p002.json",
+  "p003.json"
+ ]
+}
