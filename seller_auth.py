@@ -13,7 +13,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from playwright.sync_api import sync_playwright
 
 BASE = 'https://hinchmart-seller-updated.vercel.app'
-DEFAULT_SESSION_TTL = 4 * 3600  # 4 hours
+DEFAULT_SESSION_TTL = 12 * 3600  # 12 hours
 _SELLER_ID_RE = re.compile(r'^seller_[0-9a-f]{12}$')
 _JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{4,80}$')
 
@@ -111,7 +111,7 @@ def authenticate_seller(
     password: str,
     work_root: str = 'work',
     ttl_seconds: int = DEFAULT_SESSION_TTL,
-    timeout_ms: int = 60000,
+    timeout_ms: int = 120000,
     _playwright_factory=None,
 ) -> SellerSession:
     """Authenticate an existing HinchMart seller via headless Playwright against the deployed portal."""

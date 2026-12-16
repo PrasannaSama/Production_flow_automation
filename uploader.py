@@ -110,11 +110,11 @@ def _log(out_dir, sku, title, status):
         writer.writerow([datetime.now().isoformat(timespec='seconds'), sku, title, status])
 
 
-def _open(page, url, tries=2):
-    """Open a portal page; the site can be slow, so wait up to 90s and retry once."""
+def _open(page, url, tries=3):
+    """Open a portal page; the site can be slow, so wait up to 120s and retry."""
     for n in range(tries):
         try:
-            page.goto(url, wait_until='domcontentloaded', timeout=90000)
+            page.goto(url, wait_until='domcontentloaded', timeout=120000)
             try:
                 page.wait_for_load_state('networkidle', timeout=20000)
             except Exception:
@@ -128,13 +128,20 @@ def _open(page, url, tries=2):
 def _login(page, ctx, email, password, auth_file):
     _open(page, f'{BASE}/seller/products/add')
     if '/login' in page.url:
+        try:
+            page.wait_for_url(lambda url: '/login' not in url, timeout=8000)
+        except Exception:
+            pass
+    if '/login' in page.url:
+        _open(page, f'{BASE}/seller/products/add')
+    if '/login' in page.url:
         if not password:
             raise RuntimeError('Seller session expired or rejected (/login). Please sign in again.')
         page.get_by_role('textbox', name='seller@example.com').fill(email)
         page.get_by_role('textbox', name='Enter your password').fill(password)
         page.get_by_role('button', name='Sign In to Dashboard').click()
         try:
-            page.wait_for_url(lambda url: '/login' not in url, timeout=60000)
+            page.wait_for_url(lambda url: '/login' not in url, timeout=90000)
         except Exception:
             raise RuntimeError('Login failed - check the email and password.')
         ctx.storage_state(path=auth_file)

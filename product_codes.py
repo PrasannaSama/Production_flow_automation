@@ -7,12 +7,12 @@ _CODE_TOKEN = re.compile(
     r'[A-Za-z0-9]+(?:[-_/][A-Za-z0-9]+)*(?![A-Za-z0-9])'
 )
 _NUMERIC_LABEL = re.compile(
-    r'\b(?:SKU|MODEL|ITEM\s+CODE|PRODUCT\s+CODE|CODE|ARTICLE\s+NO|ARTICLE\s+NUMBER|'
+    r'\b(?:SKU|MODEL\s+NUMBER|MODEL\s+NO|MODEL|ITEM\s+CODE|PRODUCT\s+CODE|CODE|ARTICLE\s+NO|ARTICLE\s+NUMBER|'
     r'PART\s+NO|PART\s+NUMBER)\b\s*(?:IS\s*)?[:=#-]?\s*([0-9]{3,14})\b',
     re.I,
 )
 _CODE_LABEL = re.compile(
-    r'\b(?:SKU|MODEL|ITEM\s+CODE|PRODUCT\s+CODE|CODE|ARTICLE\s+NO|ARTICLE\s+NUMBER|'
+    r'\b(?:SKU|MODEL\s+NUMBER|MODEL\s+NO|MODEL|ITEM\s+CODE|PRODUCT\s+CODE|CODE|ARTICLE\s+NO|ARTICLE\s+NUMBER|'
     r'PART\s+NO|PART\s+NUMBER)\b',
     re.I,
 )
@@ -45,7 +45,7 @@ def generic_product_codes(text):
         start = match.start(1) if labeled else match.start()
         end = start + len(original)
         normalized = normalize_product_code(original)
-        if len(normalized) < 4:
+        if len(normalized) < (3 if labeled else 4):
             return
         if _NON_CODE_TOKEN.match(original):
             return

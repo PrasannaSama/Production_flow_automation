@@ -8,9 +8,8 @@ WORK = os.path.join(HERE, 'work')
 ROOMS = os.path.join(HERE, 'rooms')
 TREE = json.load(open(os.path.join(HERE, 'catalog_tree.json'), encoding='utf8'))
 
-st.set_page_config(page_title='ProductFlow — Seller Automation', page_icon='💠', layout='wide')
+st.set_page_config(page_title='Prodexa — Seller Automation', page_icon='💠', layout='wide')
 import ui_glass
-ui_glass.inject_glass_css()
 
 ss = st.session_state
 ss.setdefault('products', [])
@@ -21,23 +20,39 @@ import seller_auth
 
 sess = ss.get('seller_session')
 if sess is None or seller_auth.is_session_expired(sess):
-    ui_glass.render_login_hero()
+    ui_glass.inject_login_css()
     if sess is not None:
         st.warning('Your HinchMart seller session has expired. Please sign in again.')
         ss.pop('seller_session', None)
-    _, login_col, _ = st.columns([1, 1.5, 1])
+    _, login_col, _ = st.columns([1, 1.15, 1])
     with login_col:
-        with st.container(border=True):
-            st.subheader('Sign in with HinchMart Seller Account')
-            st.caption('Use your existing HinchMart seller email and password. Passwords are never saved.')
-            with st.form('seller_login_form'):
-                login_email = st.text_input('HinchMart Seller Email')
-                login_password = st.text_input('Password', type='password')
-                submitted = st.form_submit_button('Sign In', type='primary', use_container_width=True)
+        with st.container(border=True, key='login_box'):
+            st.markdown(
+                '<div class="pf-login-brand">◆ Admin · Prodexa</div>'
+                '<h1 class="pf-login-title">Login</h1>',
+                unsafe_allow_html=True,
+            )
+            login_email = st.text_input('HinchMart Seller Email', placeholder='Enter email', key='login_email')
+            show_pw = ss.get('login_show_pw', False)
+            login_password = st.text_input(
+                'Password',
+                type='default' if show_pw else 'password',
+                placeholder='Enter password',
+                key='login_password',
+            )
+            st.checkbox('Show Password', key='login_show_pw')
+            submitted = st.button('SIGN IN', type='primary', width='stretch')
+            st.markdown(
+                '<div class="pf-login-foot">'
+                'Sign in with your existing HinchMart seller email and password for an encrypted session.'
+                '</div>',
+                unsafe_allow_html=True,
+            )
             if submitted:
                 try:
                     with st.spinner('Authenticating with HinchMart seller portal…'):
                         ss.seller_session = seller_auth.authenticate_seller(login_email, login_password, work_root=WORK)
+                    ss['_mem_pw'] = login_password
                     for k in ('products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'fetched_url', 'read_done', 'pl_review', 'pl_report'):
                         ss.pop(k, None)
                     st.rerun()
@@ -45,101 +60,141 @@ if sess is None or seller_auth.is_session_expired(sess):
                     st.error(str(e))
     st.stop()
 
+ui_glass.inject_glass_css()
+
 SELLER_WORK = seller_auth.get_seller_jobs_root(WORK, sess.seller_id)
-
-# ------------------------------------------------------------------ sidebar: navigation & seller session
-with st.sidebar:
-    st.markdown('### ◆ ProductFlow')
-    nav = st.radio(
-        'Navigation',
-        [
-            'Dashboard',
-            'Upload Catalogue',
-            'Product Processing',
-            'Product Review',
-            'Price Management',
-            'Upload Results',
-            'Job History',
-            'Seller Profile',
-        ],
-        label_visibility='collapsed',
-    )
-    st.divider()
-    st.caption(f'Signed in: **{sess.email}**')
-    st.caption(f'Workspace: `{sess.seller_id}`')
-    if st.button('Sign Out', use_container_width=True):
-        seller_auth.logout_seller(sess)
-        for k in ('seller_session', 'products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'fetched_url', 'read_done', 'pl_review', 'pl_report'):
-            ss.pop(k, None)
-        st.rerun()
-    st.divider()
-    st.header('AI helper (optional)')
-    ai_provider = st.selectbox('Fill details with AI', ['Off', 'Gemini (free key)', 'Other API (OpenRouter, Groq, Mistral, LM Studio...)', 'Ollama (on this PC)'])
-    ai_key, ai_model, ai_base = '', '', ''
-    if ai_provider.startswith('Gemini'):
-        ai_key = st.text_input('Gemini API key', type='password',
-                               help='Free: aistudio.google.com > Get API key. Catalogue pages or selected product images and their details may be sent to Google.')
-        st.caption('Free tier: Google may use requests to improve its products. When Gemini is selected, catalogue page images/text or selected product images and associated details are sent.')
-    elif ai_provider.startswith('Other'):
-        import ai_assist
-        preset = st.selectbox('Service', list(ai_assist.PRESETS))
-        ai_base = st.text_input('API address', value=ai_assist.PRESETS[preset], key=f'base_{preset}')
-        ai_key = st.text_input('API key', type='password', help='Not needed for LM Studio on this PC.')
-        ai_model = st.text_input('Model name', key='oa_model', help='Must be a model that can read images (vision).')
-        if st.button('Find vision models for this key'):
-            try:
-                ss.oa_models = ai_assist.list_openai_models(ai_base, ai_key)
-            except Exception as e:
-                st.error(f'Could not get the model list: {e}')
-        if ss.get('oa_models'):
-            labels = {f"{m}{'  (free)' if f else ''}{'' if v else '  (text only?)'}": m for m, v, f in ss.oa_models[:60]}
-            pick = st.selectbox('Choose a model', list(labels))
-            ai_model = labels[pick]
-            st.caption(f'Using: {ai_model}')
-    elif ai_provider.startswith('Ollama'):
-        ai_model = st.text_input('Ollama vision model', value='qwen2.5vl:7b',
-                                 help='Install Ollama, then run:  ollama pull <this name>')
-
-# ------------------------------------------------------------------ hero & dashboard
-ui_glass.render_hero(sess.email)
 
 _inc = [p for p in ss.products if p.get('include', True)]
 _priced = [p for p in _inc if p.get('price') and float(p.get('price') or 0) > 0]
 _extra_imgs = sum(1 for p in _inc if len(p.get('images') or []) > 1)
-ui_glass.render_stat_cards([
-    ('Products Extracted', str(len(ss.products))),
-    ('Valid Prices', f'{len(_priced)}/{len(_inc)}' if _inc else '0'),
-    ('Extra Images', str(_extra_imgs)),
-    ('Seller Workspace', sess.seller_id),
-])
-
 _has_job = bool(ss.get('job')) and not ss.get('ingest_err')
 _has_prods = bool(ss.products)
 _has_prices = bool(_inc) and len(_priced) == len(_inc)
 _has_imgs = _extra_imgs > 0
 _has_upload = bool(ss.get('upload_done'))
-ui_glass.render_stepper([
-    ('Reading Catalogue', 'done' if _has_job else 'active'),
-    ('Extracting Products', 'done' if _has_prods else ('active' if _has_job else 'pending')),
-    ('Matching Supplier Prices', 'done' if _has_prices else ('active' if _has_prods else 'pending')),
-    ('Validating Products', 'done' if _has_prices else ('active' if _has_prods else 'pending')),
-    ('Preparing Images', 'done' if _has_imgs else ('active' if _has_prods else 'pending')),
-    ('Uploading Products', 'done' if _has_upload else ('active' if _has_prices else 'pending')),
-    ('Generating Report', 'done' if _has_upload else 'pending'),
-])
+
+# ------------------------------------------------------------------ sidebar: seller session & automation control
+with st.sidebar:
+    st.markdown('### ◆ Prodexa')
+    st.caption(f'Signed in: **{sess.email}**')
+    st.caption(f'Workspace: `{sess.seller_id}`')
+    if st.button('Sign Out', width='stretch'):
+        seller_auth.logout_seller(sess)
+        for k in ('seller_session', '_mem_pw', 'login_password', 'login_email', 'products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'fetched_url', 'read_done', 'pl_review', 'pl_report'):
+            ss.pop(k, None)
+        st.rerun()
+    ui_glass.render_stepper([
+        ('Reading Catalogue', 'done' if _has_job else 'active'),
+        ('Extracting Products', 'done' if _has_prods else ('active' if _has_job else 'pending')),
+        ('Matching Supplier Prices', 'done' if _has_prices else ('active' if _has_prods else 'pending')),
+        ('Validating Products', 'done' if _has_prices else ('active' if _has_prods else 'pending')),
+        ('Preparing Images', 'done' if _has_imgs else ('active' if _has_prods else 'pending')),
+        ('Uploading Products', 'done' if _has_upload else ('active' if _has_prices else 'pending')),
+        ('Generating Report', 'done' if _has_upload else 'pending'),
+    ])
+
+# ------------------------------------------------------------------ hero & organized dashboard (stats left, AI helper right corner above Step 1)
+ui_glass.render_hero(sess.email)
+
+dash_left, dash_right = st.columns([1.45, 1], gap='medium')
+with dash_left:
+    ui_glass.render_stat_cards([
+        ('Products Extracted', str(len(ss.products))),
+        ('Valid Prices', f'{len(_priced)}/{len(_inc)}' if _inc else '0'),
+        ('Extra Images', str(_extra_imgs)),
+        ('Seller Workspace', sess.seller_id),
+    ])
+
+with dash_right:
+    with st.container(border=True, key='ai_helper_card'):
+        st.header('AI helper')
+        import ai_assist
+        AI_PROVIDERS = {
+            'Off': ('off', ''),
+            'Gemini (Google)': ('gemini', ''),
+            'OpenAI': ('openai', ai_assist.PRESETS['OpenAI (paid)']),
+            'Anthropic (Claude)': ('anthropic', ai_assist.ANTHROPIC),
+            'OpenRouter': ('openai', ai_assist.PRESETS['OpenRouter (many free models)']),
+            'Groq': ('openai', ai_assist.PRESETS['Groq']),
+            'Mistral': ('openai', ai_assist.PRESETS['Mistral']),
+            'NVIDIA NIM': ('openai', ai_assist.PRESETS['NVIDIA NIM']),
+            'Ollama (local)': ('ollama', 'http://localhost:11434'),
+            'LM Studio (local)': ('openai', ai_assist.PRESETS['LM Studio (on this PC)']),
+            'Custom API (OpenAI-compatible)': ('openai', ''),
+        }
+        ai_choice = st.selectbox('AI provider', list(AI_PROVIDERS), key='ai_provider_choice')
+        ai_kind, default_endpoint = AI_PROVIDERS[ai_choice]
+        ai_slug = re.sub(r'[^a-z0-9]+', '_', ai_choice.lower()).strip('_')
+        ai_key, ai_model, ai_base, ai_host = '', '', '', 'http://localhost:11434'
+
+        if ai_kind != 'off':
+            if ai_choice == 'Custom API (OpenAI-compatible)':
+                ai_base = st.text_input('API address', value=default_endpoint, placeholder='https://api.example.com/v1', key='ai_base_custom')
+            elif ai_choice == 'LM Studio (local)':
+                ai_base = st.text_input('LM Studio address', value=default_endpoint, key='ai_base_lmstudio')
+            elif ai_kind == 'ollama':
+                ai_host = st.text_input('Ollama address', value=default_endpoint, key='ai_host_ollama')
+            elif ai_kind == 'openai':
+                ai_base = default_endpoint
+
+            if ai_kind != 'ollama':
+                key_help = {
+                    'gemini': 'Get a key at aistudio.google.com. Catalogue pages or product images are sent to Google.',
+                    'anthropic': 'Get a key at console.anthropic.com.',
+                }.get(ai_kind, 'Not needed for local LM Studio.' if 'localhost' in ai_base else 'Enter your API key for this AI provider.')
+                ai_key = st.text_input(f'{ai_choice} API key', type='password', key=f'ai_key_{ai_slug}', help=key_help)
+
+            endpoint_id = ai_host if ai_kind == 'ollama' else ai_base
+            cache_key = f'{ai_slug}:{endpoint_id}'
+            models_cache = ss.setdefault('ai_models_cache', {})
+            can_fetch = (
+                (ai_kind == 'ollama' and bool(ai_host))
+                or (ai_kind in ('gemini', 'anthropic') and bool(ai_key))
+                or (ai_kind == 'openai' and bool(ai_base) and (bool(ai_key) or 'localhost' in ai_base or '127.0.0.1' in ai_base))
+            )
+            if st.button('Fetch models', width='stretch', disabled=not can_fetch, key=f'fetch_models_{ai_slug}'):
+                try:
+                    fetched = ai_assist.fetch_models(ai_kind, key=ai_key, base_url=ai_base, host=ai_host)
+                    if not fetched:
+                        st.warning('No models returned for this API key.')
+                    models_cache[cache_key] = fetched
+                except Exception as e:
+                    st.error(f'Could not fetch models: {e}')
+
+            fetched_list = models_cache.get(cache_key) or []
+            if fetched_list:
+                labels = {}
+                for m, v, f in fetched_list[:80]:
+                    tag = f"{m}{'  (free)' if f else ''}{'' if v else '  (text only?)'}"
+                    labels[tag] = m
+                options = list(labels) + ['Enter model name manually…']
+                pick = st.selectbox('Choose a model', options, key=f'ai_pick_{ai_slug}')
+                if pick == 'Enter model name manually…':
+                    ai_model = st.text_input('Model name', key=f'ai_manual_{ai_slug}')
+                else:
+                    ai_model = labels[pick]
+                    st.caption(f'Using: `{ai_model}`')
+            else:
+                ai_model = st.text_input(
+                    'Model name',
+                    value='',
+                    placeholder='Auto-select best vision model',
+                    key=f'ai_text_{ai_slug}',
+                    help='Leave blank to auto-fetch and pick a vision model using your API key, or click "Fetch models" to choose one.',
+                )
 
 # ------------------------------------------------------------------ step 1: Input files / URL
-st.header('Step 1 · Read the catalogue')
+ui_glass.render_section_header('Step 1 · Read the catalogue', 'Upload files or fetch a URL, then configure product details')
 import reader_options
 
 def ai_provider_name():
-    return 'gemini' if ai_provider.startswith('Gemini') else ('openai' if ai_provider.startswith('Other') else 'ollama')
+    return ai_kind
 
 def ai_is_ready():
-    if ai_provider == 'Off': return False
-    if ai_provider.startswith('Gemini'): return bool(ai_key)
-    if ai_provider.startswith('Other'): return bool(ai_base and ai_model and (ai_key or 'localhost' in ai_base))
-    return bool(ai_model)
+    if ai_kind == 'off': return False
+    if ai_kind in ('gemini', 'anthropic'): return bool(ai_key)
+    if ai_kind == 'openai': return bool(ai_base and (ai_key or 'localhost' in ai_base or '127.0.0.1' in ai_base))
+    return bool(ai_host)
 
 PH = '— choose —'
 c1, c2 = st.columns(2)
@@ -290,14 +345,14 @@ if st.button('Read the catalogue', type='primary', disabled=not chosen):
         read_error = 'Fast Reader only supports single-product-per-page PDFs. Select Smart AI Reader (Default) for this input.'
     else:
         if not ai_ready:
-            read_error = ('Smart AI Reader is selected, but no AI helper is configured. Configure the existing AI helper '
-                          'in the sidebar, or explicitly select Fast Reader (Optional) for a supported PDF.')
+            read_error = ('Smart AI Reader is selected, but no AI helper is configured. Configure the AI helper '
+                          'above Step 1, or explicitly select Fast Reader (Optional) for a supported PDF.')
         else:
             import smart_reader
             prods, snotes, ai_error = reader_options.call_smart_reader(
                 smart_reader.read_pages,
                 job=job, out_dir=out_dir, provider=ai_provider_name(), base_url=ai_base,
-                key=ai_key, model=ai_model or None, brand=brand_name, product_name=product_name,
+                key=ai_key, model=ai_model or None, host=ai_host, brand=brand_name, product_name=product_name,
                 stock=int(default_stock), default_price=default_price or None, pages=parse_pages(page_range),
                 progress=lambda i, n, pn: bar.progress(i / n, text=f'AI is reading page {pn} ({i} of {n})…'))
             if ai_error:
@@ -322,6 +377,10 @@ if ss.get('read_done') and not ss.products:
     if any('AI could not read' in n for n in ss.notes):
         st.error('AI could not read one or more catalogue pages due to provider timeouts or overload. '
                  'Successful pages are cached — click Read the catalogue again to retry the failed pages.')
+    elif ss.get('used_reader') == 'fast reader':
+        st.error('Fast Reader found no selectable product codes in this PDF. '
+                 'This PDF may be image-based/scanned or have multiple products per page — '
+                 'configure an AI provider in AI helper above Step 1 and select Smart AI Reader (Default).')
     else:
         st.error('No products were found in this catalogue, so there is nothing to check in Step 2. '
                  'This tool looks for sellable products with a product code. '
@@ -330,7 +389,7 @@ if ss.get('read_done') and not ss.products:
         st.write('•', n)
 
 if ss.products:
-    st.header('Step 2 · Check and correct')
+    ui_glass.render_section_header('Step 2 · Check and correct', 'Match supplier prices, review extracted items, and fill details')
     st.success(f'Found {len(ss.products)} products using the {ss.get("used_reader", "reader")}' + (f' · {len(ss.notes)} notes' if ss.notes else ''))
     with st.expander('💰 Fill prices from the supplier price list (Excel / CSV / PDF / Image)'):
         pl_file = st.file_uploader(
@@ -538,7 +597,7 @@ if ss.products:
                     st.success(f'{n_set} confirmed web prices applied.')
                     st.rerun()
     ss.setdefault('table_v', 0)
-    if ai_provider != 'Off':
+    if ai_kind != 'off':
         ready = ai_is_ready()
         if st.button('✨ Fill colour, pattern, features & description with AI', disabled=not ready):
             import ai_assist
@@ -546,7 +605,7 @@ if ss.products:
             try:
                 probs = ai_assist.fill_products(
                     ss.products, ss.out_dir, ai_provider_name(), base_url=ai_base,
-                    key=ai_key, model=ai_model or None,
+                    key=ai_key, model=ai_model or None, host=ai_host,
                     on_progress=lambda i, n, sku: bar.progress(i / n, text=f'AI is looking at {sku} ({i} of {n})…'))
                 json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
                 ss.ai_problems = probs
@@ -744,7 +803,7 @@ if ss.products:
         seller_auth.validate_seller_path(WORK, sess.seller_id, ss.out_dir)
         tmp_auth = seller_auth.decrypt_storage_state_to_temp(sess)
         try:
-            env = dict(os.environ, SELLER_EMAIL=sess.email, SELLER_PASSWORD='', PYTHONIOENCODING='utf-8')
+            env = dict(os.environ, SELLER_EMAIL=sess.email, SELLER_PASSWORD=ss.get('_mem_pw', ''), PYTHONIOENCODING='utf-8')
             cmd = [sys.executable, os.path.join(HERE, 'uploader.py'), ss.out_dir, '--auth-file', tmp_auth, '--headless']
             if mode.startswith('Create'):
                 cmd.append('--live')

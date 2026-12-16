@@ -291,6 +291,11 @@ def _read_one_page(
                                             timeout=request_timeout, max_attempts=1)
                     if sleep_after: sleep_fn(7)                  # free tier: about 10 requests / minute
                     return raw_out
+                if provider == 'anthropic':
+                    raw_out = ai.ask_anthropic(key, model, raster, prompt, max_side=1400, max_tokens=4096,
+                                               timeout=request_timeout, max_attempts=1)
+                    if sleep_after: sleep_fn(1)
+                    return raw_out
                 if provider == 'openai':
                     raw_out = ai.ask_openai_compat(base_url, key, model, raster, prompt, max_side=1400, max_tokens=4096)
                     if sleep_after: sleep_fn(2)
@@ -431,8 +436,8 @@ def read_pages(job, out_dir=None, provider='gemini', key=None, model=None, host=
 
     page_set = set(pages) if pages else None
     todo = [p for p in job_pages if page_set is None or p.index in page_set]
-    if provider == 'gemini' and not ask:
-        model = model or ai.gemini_pick_model(key)
+    if not ask:
+        model = model or ai.pick_model(provider, key=key or '', base_url=base_url, host=host)
 
     products, notes, seen = [], [], set()
     open_docs = {}
@@ -518,8 +523,8 @@ def read_pdf(pdf, out_dir, provider='gemini', key=None, model=None, host='http:/
     doc = fitz.open(pdf)
     try:
         todo = [p for p in (pages or range(1, len(doc) + 1)) if 1 <= p <= len(doc)]
-        if provider == 'gemini' and not ask:
-            model = model or ai.gemini_pick_model(key)
+        if not ask:
+            model = model or ai.pick_model(provider, key=key or '', base_url=base_url, host=host)
         products, notes, seen = [], [], set()
         for n, pn in enumerate(todo, 1):
             if progress: progress(n, len(todo), pn)

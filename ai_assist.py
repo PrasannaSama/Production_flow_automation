@@ -1,12 +1,8 @@
-"""ai_assist.py - OPTIONAL: let a vision AI look at each product picture and fill in colour, pattern,
+"""ai_assist.py - Let a vision AI look at each product picture and fill in colour, pattern,
 features and description (instead of typing them in the Step 2 table).
 
-Two free options (the seller chooses one):
-  1) Gemini  - free key from https://aistudio.google.com  (Get API key). Needs internet.
-               NOTE: on Google's free tier, Google may use the data you send to improve its products.
-               We send ONLY the product picture and the product code/size - never login or prices.
-  2) Ollama  - runs a vision model on your own computer (https://ollama.com). No key, no internet, private.
-               Needs a reasonably strong PC (8 GB+ RAM; slow without a graphics card).
+Supports Gemini, OpenAI, Anthropic (Claude), OpenRouter, Groq, Mistral, NVIDIA NIM,
+LM Studio, Ollama (local), and any OpenAI-compatible API.
 
 The AI is told to describe ONLY what is visible and never to invent material, waterproofing, price, etc.
 Everything it writes lands in the editable table, so a person still has the last word.
@@ -62,17 +58,32 @@ def _http(url, body=None, headers=None, timeout=120):
 
 
 # ------------------------------------------------------------------ Gemini
-def gemini_pick_model(key):
-    """Ask Google which models this key can use and pick a current 'flash' text+vision model."""
+def list_gemini_models(key):
+    """Fetch available Gemini generateContent models for this API key."""
     data = _http(f'{GEMINI}/models?pageSize=200', headers={'x-goog-api-key': key})
     names = [m['name'].split('/')[-1] for m in data.get('models', [])
              if 'generateContent' in m.get('supportedGenerationMethods', [])]
-    ok = [n for n in names if 'flash' in n and not any(x in n for x in ('image', 'lite', 'tts', 'live', 'audio', 'preview-0', 'thinking', 'exp'))]
+    filtered = [n for n in names if not any(x in n for x in ('tts', 'live', 'audio', 'embedding', 'aqa', 'imagen', 'veo'))]
+    if not filtered:
+        filtered = names
+
+    def sort_key(n):
+        m = re.search(r'(\d+(?:\.\d+)?)', n)
+        ver = float(m.group(1)) if m else 0.0
+        is_flash = 'flash' in n and 'image' not in n
+        return (not is_flash, -ver, n)
+
+    return [(n, True, False) for n in sorted(filtered, key=sort_key)]
+
+
+def gemini_pick_model(key):
+    """Ask Google which models this key can use and pick a current 'flash' text+vision model."""
+    models = [m for m, _, _ in list_gemini_models(key)]
+    ok = [n for n in models if 'flash' in n and not any(x in n for x in ('image', 'lite', 'tts', 'live', 'audio', 'preview-0', 'thinking', 'exp'))]
     if not ok:
-        ok = [n for n in names if 'flash' in n and 'image' not in n]
+        ok = [n for n in models if 'flash' in n and 'image' not in n]
     if not ok:
         raise RuntimeError('No suitable Gemini model found for this key.')
-    # prefer the highest version number
     def ver(n):
         m = re.search(r'(\d+(?:\.\d+)?)', n)
         return float(m.group(1)) if m else 0
@@ -102,14 +113,74 @@ def ask_gemini(key, model, image_path, prompt, max_side=768, max_tokens=2048, ti
 
 
 # ------------------------------------------------------------------ Ollama (local)
+def list_ollama_models(host='http://localhost:11434'):
+    """Fetch installed models from a local Ollama server."""
+    try:
+        data = _http(f"{host.rstrip('/')}/api/tags", timeout=15)
+    except urllib.error.URLError as e:
+        raise RuntimeError(f'Cannot reach Ollama at {host}. Start Ollama first.') from e
+    out = []
+    for m in data.get('models', []):
+        name = m.get('name', '')
+        if not name:
+            continue
+        vision = bool(re.search(r'vl|vision|llava|minicpm|gemma3|gemma-3|llama3\.2-vision|bakllava|moondream', name, re.I))
+        out.append((name, vision, True))
+    return sorted(out, key=lambda t: (not t[1], t[0]))
+
+
 def ask_ollama(model, image_path, prompt, host='http://localhost:11434', max_side=640):
     body = {'model': model, 'stream': False, 'format': 'json',
             'messages': [{'role': 'user', 'content': prompt, 'images': [_jpeg_b64(image_path, max_side)]}]}
     try:
-        data = _http(f'{host}/api/chat', body, timeout=600)
+        data = _http(f'{host.rstrip("/")}/api/chat', body, timeout=600)
     except urllib.error.URLError:
         raise RuntimeError('Cannot reach Ollama. Install it from ollama.com, start it, and run: ollama pull ' + model)
     return data['message']['content']
+
+
+# ------------------------------------------------------------------ Anthropic (Claude)
+ANTHROPIC = 'https://api.anthropic.com/v1'
+
+
+def list_anthropic_models(key):
+    """Fetch available Anthropic Claude models for this API key."""
+    headers = {'x-api-key': key, 'anthropic-version': '2023-06-01'}
+    data = _http(f'{ANTHROPIC}/models', headers=headers)
+    out = [(m['id'], True, False) for m in data.get('data', []) if m.get('id')]
+    return sorted(out, key=lambda t: t[0], reverse=True)
+
+
+def ask_anthropic(key, model, image_path, prompt, max_side=1000, max_tokens=2048, timeout=120, max_attempts=3):
+    headers = {'x-api-key': key, 'anthropic-version': '2023-06-01'}
+    body = {
+        'model': model,
+        'max_tokens': max_tokens,
+        'temperature': 0.1,
+        'messages': [{
+            'role': 'user',
+            'content': [
+                {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': _jpeg_b64(image_path, max_side)}},
+                {'type': 'text', 'text': prompt},
+            ],
+        }],
+    }
+
+    def _call():
+        try:
+            data = _http(f'{ANTHROPIC}/messages', body, headers, timeout=timeout)
+            return ''.join(b.get('text', '') for b in data.get('content', []) if b.get('type') == 'text')
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 529):
+                raise
+            msg = e.read().decode('utf-8', 'ignore')[:300]
+            raise RuntimeError(f'Anthropic error {e.code}: {msg}') from e
+
+    try:
+        return retry_with_backoff(_call, max_attempts=max_attempts)
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode('utf-8', 'ignore')[:300]
+        raise RuntimeError(f'Anthropic error {e.code}: {msg}') from e
 
 
 # ------------------------------------------------------------------ any "OpenAI-compatible" API
@@ -224,14 +295,64 @@ def apply_ai(p, d):
     return p
 
 
+def fetch_models(provider, key='', base_url='', host='http://localhost:11434'):
+    """Fetch available models for any supported AI provider using its API key/endpoint."""
+    try:
+        if provider == 'gemini':
+            if not key:
+                raise RuntimeError('Enter a Gemini API key first.')
+            return list_gemini_models(key)
+        if provider == 'anthropic':
+            if not key:
+                raise RuntimeError('Enter an Anthropic API key first.')
+            return list_anthropic_models(key)
+        if provider == 'ollama':
+            return list_ollama_models(host)
+        if not base_url:
+            raise RuntimeError('Enter an API base URL first.')
+        return list_openai_models(base_url, key)
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode('utf-8', 'ignore')[:300]
+        raise RuntimeError(f'API error {e.code}: {msg}') from e
+    except urllib.error.URLError as e:
+        raise RuntimeError(f'Cannot reach AI service: {e.reason}') from e
+
+
+def pick_model(provider, key='', base_url='', host='http://localhost:11434'):
+    """Auto-fetch and pick a suitable vision model for any provider when no model name is given."""
+    if provider == 'gemini':
+        return gemini_pick_model(key)
+    models = fetch_models(provider, key=key, base_url=base_url, host=host)
+    if not models:
+        raise RuntimeError(f'No models found for {provider}.')
+    if provider == 'openai':
+        vision_free = [m for m, v, f in models if v and f]
+        vision = [m for m, v, _ in models if v]
+        pool = vision_free or vision or [m for m, _, _ in models]
+        if base_url and 'api.openai.com' in base_url:
+            for pref in ('gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'gpt-4.1'):
+                if pref in pool:
+                    return pref
+        return pool[0]
+    if provider == 'anthropic':
+        for pref_sub in ('sonnet', 'haiku', 'opus'):
+            for m, _, _ in models:
+                if pref_sub in m.lower():
+                    return m
+        return models[0][0]
+    # ollama
+    vision = [m for m, v, _ in models if v]
+    return (vision or [m for m, _, _ in models])[0]
+
+
 def fill_products(products, base_dir, provider, key=None, model=None, host='http://localhost:11434',
                   on_progress=None, only=None, ask=None, base_url=''):
-    """provider: 'gemini' or 'ollama'. Returns list of problems (empty = all fine). `ask` is for testing."""
+    """provider: 'gemini', 'openai', 'anthropic', or 'ollama'. Returns list of problems. `ask` is for testing."""
     import os
     problems = []
     todo = [p for p in products if p.get('include', True) and (not only or p['sku'] in only)]
-    if provider == 'gemini' and not ask:
-        model = model or gemini_pick_model(key)
+    if not ask:
+        model = model or pick_model(provider, key=key or '', base_url=base_url, host=host)
     for i, p in enumerate(todo, 1):
         if on_progress: on_progress(i, len(todo), p['sku'])
         try:
@@ -242,6 +363,9 @@ def fill_products(products, base_dir, provider, key=None, model=None, host='http
             elif provider == 'gemini':
                 raw = ask_gemini(key, model, img, prompt)
                 if i < len(todo): time.sleep(7)          # stay under ~10 requests / minute on the free tier
+            elif provider == 'anthropic':
+                raw = ask_anthropic(key, model, img, prompt)
+                if i < len(todo): time.sleep(1)
             elif provider == 'openai':
                 raw = ask_openai_compat(base_url, key, model, Image.open(img), prompt, max_side=768)
                 if i < len(todo): time.sleep(2)
