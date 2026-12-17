@@ -27,6 +27,7 @@ SUPPORTED_PRICE_LIST_EXTS = ('.xlsx', '.xls', '.csv', '.pdf', '.png', '.jpg', '.
 
 
 def _norm(s):
+    """Strip punctuation/whitespace and uppercase for normalized product-code comparison."""
     return re.sub(r'[^A-Z0-9]', '', str(s).upper())
 
 
@@ -37,6 +38,7 @@ def _ocr_norm(s):
 
 
 def _digits(s):
+    """Extract only digit sequences to prevent fuzzy matching across different numeric IDs."""
     return ''.join(re.findall(r'\d+', str(s)))
 
 
@@ -51,8 +53,10 @@ def validate_price(v):
             return None
         return val if math.isfinite(val) and val > 0 else None
     s = str(v).strip()
+    # Reject negative numbers, accounting parentheses, and ranges containing hyphens.
     if not s or s.startswith(('-', '−', '(')) or re.search(r'[-−]\s*\d', s):
         return None
+    # Strip currency prefixes, thousands separators, and trailing "/-" notation.
     cleaned = re.sub(r'^(?:₹|rs\.?|inr)\s*', '', s, flags=re.I)
     cleaned = cleaned.replace(',', '').strip()
     cleaned = re.sub(r'\s*/-$', '', cleaned)
@@ -66,14 +70,17 @@ def validate_price(v):
 
 
 def _to_number(v):
+    """Backward-compatible alias for validate_price."""
     return validate_price(v)
 
 
 def _read_bytes_and_name(file):
+    """Read raw bytes and basename from either a filesystem path or an uploaded file-like object."""
     name = getattr(file, 'name', str(file))
     if isinstance(file, (str, os.PathLike)):
         with open(file, 'rb') as f:
             return f.read(), os.path.basename(str(file))
+    # Preserve the caller's stream cursor position when reading file-like objects.
     pos = file.tell() if hasattr(file, 'tell') else None
     if hasattr(file, 'seek'):
         file.seek(0)
@@ -84,6 +91,7 @@ def _read_bytes_and_name(file):
 
 
 def _table_with_header(raw):
+    """Scan the top 15 rows to locate the real header row above supplier title/banner rows."""
     if raw.empty:
         raise ValueError('This price-list sheet is empty.')
     raw = raw.fillna('')
@@ -107,6 +115,7 @@ def load_table(file, sheet_name=0):
 
 
 def _find(cols, words, exclude=()):
+    """Return the first column name containing any keyword in words and none in exclude."""
     low = {c: c.lower() for c in cols}
     for w in words:
         for c, l in low.items():
@@ -116,10 +125,12 @@ def _find(cols, words, exclude=()):
 
 
 def detect_columns(df):
+    """Map semantic price-list fields (code, price, mrp, selling, stock, etc.) to DataFrame columns."""
     cols = list(df.columns)
     code = _find(cols, CODE_WORDS)
     mrp = _find(cols, MRP_WORDS)
     sell = _find(cols, SELL_WORDS)
+    # Exclude MRP and selling keywords when picking the base/dealer price column.
     base = _find(cols, BASE_WORDS, exclude=MRP_WORDS + SELL_WORDS)
     return {'code': code, 'price': base, 'mrp': mrp, 'selling': sell,
             'stock': _find(cols, STOCK_WORDS), 'description': _find(cols, DESC_WORDS),
@@ -128,6 +139,7 @@ def detect_columns(df):
 
 
 def _new_entry(raw_code, raw_price, source, source_file, norm_code=None, **extra):
+    """Construct a standardized price-list entry dict with provenance and validated price."""
     code = str(raw_code or '').strip()
     raw_price_text = '' if raw_price is None else str(raw_price).strip()
     return {
@@ -149,12 +161,14 @@ def _new_entry(raw_code, raw_price, source, source_file, norm_code=None, **extra
 
 
 def _extract_table_entries(df, name, location_prefix=''):
+    """Convert rows of a parsed table into standardized price-list entries, flagging invalid rows."""
     cols = detect_columns(df)
     if not cols.get('code') or not (cols.get('price') or cols.get('mrp') or cols.get('selling')):
         raise ValueError(f'Could not find a product-code column and a price column in {name}{location_prefix}.')
     entries = []
     for idx, row in df.iterrows():
         raw_code = str(row[cols['code']] or '').strip()
+        # Fall back to selling price or MRP only if no dedicated base-price column exists.
         raw_p = row[cols['price']] if cols.get('price') else (
             row[cols['selling']] if cols.get('selling') else row[cols['mrp']]
         )
@@ -226,8 +240,10 @@ def _parse_text_lines_to_entries(lines, source_prefix, source_file=''):
 
 
 def _ocr_image_to_lines(pil_img):
+    """Run OCR on a price-list image and reconstruct horizontal text lines by y-coordinate."""
     import cv2
     import pdf_to_products as ptp
+    # Honor EXIF orientation so rotated phone photos of price sheets read upright.
     im = ImageOps.exif_transpose(pil_img).convert('RGB')
     im.thumbnail((2000, 2000))
     boxes = ptp.read_text(cv2.cvtColor(np.array(im), cv2.COLOR_RGB2BGR))
@@ -352,6 +368,7 @@ def _fuzzy_candidates(prod_keys, unique_codes):
 
 
 def _value_for_spec(product, patterns):
+    """Look up the first non-empty product spec whose key matches any substring in patterns."""
     for key, value in (product.get('specs') or {}).items():
         if value not in (None, '') and any(pattern in str(key).lower() for pattern in patterns):
             return str(value).strip()
@@ -359,6 +376,7 @@ def _value_for_spec(product, patterns):
 
 
 def _size_from_text(value):
+    """Extract an 'A x B' dimension expression from free-form title or description text."""
     match = re.search(
         r'\d+(?:\.\d+)?\s*(?:mm|cm|inches|inch|in|ft|feet|m)?\s*[x×]\s*'
         r'\d+(?:\.\d+)?\s*(?:mm|cm|inches|inch|in|ft|feet|m)?',
@@ -368,16 +386,19 @@ def _size_from_text(value):
 
 
 def _pack_from_text(value):
+    """Extract a pack-quantity phrase such as '10 pcs' or '2 packs' from free-form text."""
     match = re.search(r'\b\d+\s*(?:pcs?|pieces?|nos?|packs?)\b', str(value or ''), re.I)
     return match.group(0) if match else ''
 
 
 def _pack_count(value):
+    """Return the numeric pack count (or normalized string) for comparing pack quantities."""
     match = re.search(r'\d+', str(value or ''))
     return match.group(0) if match else _norm(value)
 
 
 def _entry_conflicts_with_product(product, entry):
+    """Return a conflict reason if a price-list row differs from the product on size, variant, or pack."""
     product_size = _value_for_spec(product, ('size', 'dimension')) or _size_from_text(product.get('title', ''))
     entry_size = str(entry.get('size') or '').strip() or _size_from_text(
         f"{entry.get('description', '')} {entry.get('raw_line', '')}"

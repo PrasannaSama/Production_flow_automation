@@ -27,9 +27,15 @@ _OFFICE_LOCK = threading.Lock()
 
 
 def find_soffice() -> str | None:
+    """Locate a LibreOffice (`soffice`) executable on PATH or standard Windows install paths.
+
+    Exists so Office ingestion can prefer LibreOffice headless conversion when available.
+    """
+    # Check system PATH first (covers Linux, macOS, and custom Windows PATH setups)
     found = shutil.which('soffice') or shutil.which('libreoffice')
     if found:
         return found
+    # Fall back to default Windows installation directories when PATH isn't configured
     for cand in (
         r'C:\Program Files\LibreOffice\program\soffice.exe',
         r'C:\Program Files (x86)\LibreOffice\program\soffice.exe',
@@ -40,11 +46,18 @@ def find_soffice() -> str | None:
 
 
 def _convert_libreoffice(src_path: str, pdf_out_dir: str, limits: Limits) -> str:
+    """Convert an Office document to PDF using LibreOffice in isolated headless mode.
+
+    Exists to produce faithful page/slide layouts via LibreOffice without colliding
+    with concurrent Office conversions or user desktop profiles.
+    """
     soffice = find_soffice()
     if not soffice:
         raise RuntimeError('LibreOffice not installed')
     os.makedirs(pdf_out_dir, exist_ok=True)
+    # Use a temporary user profile and process lock so parallel LibreOffice runs don't conflict
     with tempfile.TemporaryDirectory() as prof_dir, _OFFICE_LOCK:
+        # Format the temp profile path as a file:// URI required by -env:UserInstallation
         prof_uri = 'file:///' + prof_dir.replace('\\', '/').lstrip('/')
         cmd = [
             soffice,
@@ -58,12 +71,14 @@ def _convert_libreoffice(src_path: str, pdf_out_dir: str, limits: Limits) -> str
         try:
             _, stderr = proc.communicate(timeout=limits.office_timeout)
         except subprocess.TimeoutExpired:
+            # Kill stalled LibreOffice processes and drain pipes before raising
             proc.kill()
             proc.communicate()
             raise IngestError(f'LibreOffice timed out after {limits.office_timeout:.0f}s converting "{os.path.basename(src_path)}".')
         if proc.returncode != 0:
             raise RuntimeError(f'LibreOffice exit {proc.returncode}: {stderr.decode("utf-8", "ignore")[:200]}')
 
+    # Look up the expected <stem>.pdf output, or fall back to any PDF created in pdf_out_dir
     stem = os.path.splitext(os.path.basename(src_path))[0]
     pdf_path = os.path.join(pdf_out_dir, f'{stem}.pdf')
     if not os.path.exists(pdf_path):
@@ -75,9 +90,14 @@ def _convert_libreoffice(src_path: str, pdf_out_dir: str, limits: Limits) -> str
 
 
 def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: Limits) -> str:
+    """Convert an Office document to PDF via Windows Microsoft Office COM automation.
+
+    Exists as a high-fidelity Windows fallback when LibreOffice is unavailable.
+    """
     if sys.platform != 'win32':
         raise RuntimeError('MS Office COM only available on Windows')
     try:
+        # Import pywin32 lazily so non-Windows or headless environments don't fail at import time
         import pythoncom
         import win32com.client
     except ImportError as e:
@@ -87,6 +107,7 @@ def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: 
     abs_src = os.path.abspath(src_path)
     abs_pdf = os.path.abspath(pdf_out_path)
 
+    # Serialize COM automation calls and initialize COM apartment on the worker thread
     with _OFFICE_LOCK:
         pythoncom.CoInitialize()
         app = None
@@ -94,17 +115,21 @@ def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: 
         timed_out = threading.Event()
 
         def _watchdog():
+            """Signal timeout if COM open/export hangs past limits.office_timeout."""
             timed_out.set()
 
+        # Start a daemon watchdog timer because COM calls don't accept a native timeout parameter
         timer = threading.Timer(limits.office_timeout, _watchdog)
         timer.daemon = True
         timer.start()
         try:
             if kind in ('doc', 'docx'):
+                # Launch an isolated invisible Word instance with alerts suppressed
                 app = win32com.client.DispatchEx('Word.Application')
                 app.Visible = False
                 app.DisplayAlerts = 0
                 try:
+                    # Disable macros for untrusted input documents
                     app.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
                 except Exception:
                     pass
@@ -118,20 +143,25 @@ def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: 
                 )
                 if timed_out.is_set():
                     raise IngestError('Word conversion timed out.')
+                # 17 = wdExportFormatPDF
                 doc.ExportAsFixedFormat(abs_pdf, 17)  # wdExportFormatPDF
             elif kind in ('ppt', 'pptx'):
+                # Launch an isolated PowerPoint instance and open the deck windowless
                 app = win32com.client.DispatchEx('PowerPoint.Application')
                 try:
+                    # Disable macros for untrusted input presentations
                     app.AutomationSecurity = 3
                 except Exception:
                     pass
                 doc = app.Presentations.Open(abs_src, ReadOnly=True, Untitled=True, WithWindow=False)
                 if timed_out.is_set():
                     raise IngestError('PowerPoint conversion timed out.')
+                # 32 = ppSaveAsPDF
                 doc.SaveAs(abs_pdf, 32)  # ppSaveAsPDF
             else:
                 raise RuntimeError(f'Unsupported COM kind: {kind}')
         finally:
+            # Always cancel the timer, close the document/app, and uninitialize COM
             timer.cancel()
             try:
                 if doc is not None:
@@ -152,20 +182,27 @@ def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: 
 
 # --------------------------------------------------------------------------- Pure-Python DOCX fallback
 def _extract_docx_images_from_xml(el, part, limits: Limits) -> list[Image.Image]:
+    """Extract and RGB-normalize embedded DrawingML images referenced within an XML element.
+
+    Exists so the pure-Python DOCX fallback can render inline pictures alongside text/tables.
+    """
     imgs: list[Image.Image] = []
     r_ns = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
     a_ns = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    # Walk all DrawingML blip nodes to find embedded relationship IDs
     for blip in el.iter(f'{{{a_ns}}}blip'):
         rid = blip.attrib.get(f'{{{r_ns}}}embed')
         if not rid or rid not in part.related_parts:
             continue
         try:
             blob = part.related_parts[rid].blob
+            # Guard Pillow against decompression bombs while decoding embedded media
             old_max = Image.MAX_IMAGE_PIXELS
             Image.MAX_IMAGE_PIXELS = limits.max_image_pixels
             try:
                 im = Image.open(io.BytesIO(blob))
                 im.load()
+                # Composite alpha onto white or convert non-RGB modes for consistent pasting
                 if im.mode in ('RGBA', 'LA', 'PA'):
                     rgba = im.convert('RGBA')
                     bg = Image.new('RGB', rgba.size, (255, 255, 255))
@@ -177,6 +214,7 @@ def _extract_docx_images_from_xml(el, part, limits: Limits) -> list[Image.Image]
             finally:
                 Image.MAX_IMAGE_PIXELS = old_max
         except Exception:
+            # Skip individual corrupt/unsupported embedded images without failing the whole doc
             continue
     return imgs
 
@@ -189,6 +227,10 @@ def _render_docx_fallback(
     limits: Limits,
     max_pages_budget: int | None = None,
 ) -> tuple[list[Page], list[str]]:
+    """Render a DOCX file to paginated PNGs and extracted text using pure Python.
+
+    Exists as a zero-dependency fallback when neither LibreOffice nor MS Office is available.
+    """
     doc = DocxDocument(src_path)
     W, H = 1654, 2339  # A4 @ 200 DPI
     margin = 72
@@ -205,6 +247,7 @@ def _render_docx_fallback(
     budget = max_pages_budget if max_pages_budget is not None else limits.max_pages
 
     def new_canvas(pn: int):
+        """Allocate a blank A4 RGB page canvas with its top banner header."""
         c = Image.new('RGB', (W, H), (255, 255, 255))
         d = ImageDraw.Draw(c)
         draw_page_header(d, W, source_name, f'Word document  ·  Page {pn}', header_h=header_h)
@@ -214,6 +257,7 @@ def _render_docx_fallback(
     canvas, draw, y, txt_lines = new_canvas(pn)
 
     def flush_page():
+        """Persist the current rendered page PNG + text file and reset state for the next page."""
         nonlocal pn, canvas, draw, y, txt_lines
         if len(pages) >= budget:
             raise IngestError(f'"{source_name}" exceeds page budget ({budget} pages).')
@@ -241,6 +285,7 @@ def _render_docx_fallback(
         canvas, draw, y, txt_lines = new_canvas(pn)
 
     has_content = False
+    # Walk body children in XML order to preserve interleaved paragraph and table sequence
     for child in doc.element.body.iterchildren():
         if isinstance(child, CT_P):
             para = DocxParagraph(child, doc)
@@ -254,6 +299,7 @@ def _render_docx_fallback(
             if text:
                 has_content = True
                 for line in wrap_text(text, font, avail_w, max_lines=40):
+                    # Paginate before drawing if the next line would cross the bottom margin
                     if y + line_h > bottom_limit:
                         flush_page()
                     draw.text((margin, y), line, fill=(20, 24, 34), font=font)
@@ -265,6 +311,7 @@ def _render_docx_fallback(
                 has_content = True
                 pic = im.copy()
                 pic.thumbnail((avail_w, 720), Image.Resampling.LANCZOS)
+                # Move tall images to a fresh page unless we are already near the top
                 if y + pic.height + 16 > bottom_limit and y > header_h + 40:
                     flush_page()
                 canvas.paste(pic, (margin + (avail_w - pic.width) // 2, y))
@@ -275,6 +322,7 @@ def _render_docx_fallback(
             if not tbl.rows:
                 continue
             has_content = True
+            # Compute uniform column widths across the widest row
             n_cols = max(1, max(len(r.cells) for r in tbl.rows))
             col_w = max(90, avail_w // n_cols)
             for r_i, row in enumerate(tbl.rows):
@@ -282,12 +330,14 @@ def _render_docx_fallback(
                 row_imgs = [_extract_docx_images_from_xml(c._tc, doc.part, limits) for c in row.cells]
                 font = f_tbl_b if r_i == 0 else f_tbl
                 wrapped = [wrap_text(t, font, col_w - 12, max_lines=6) for t in row_texts]
+                # Size row height to fit whichever is taller: wrapped text or embedded cell thumbnails
                 rh = max(34, max((len(ls) for ls in wrapped), default=1) * 25 + 12)
                 for ims in row_imgs:
                     if ims:
                         rh = max(rh, min(180, ims[0].height) + 14)
                 if y + rh > bottom_limit and y > header_h + 40:
                     flush_page()
+                # Shade header and alternating rows for readability
                 bg = (236, 241, 250) if r_i == 0 else ((250, 251, 254) if r_i % 2 else (255, 255, 255))
                 draw.rectangle([margin, y, margin + col_w * n_cols, y + rh], fill=bg)
                 for c_i in range(len(row.cells)):
@@ -307,6 +357,7 @@ def _render_docx_fallback(
                 y += rh
             y += 14
 
+    # Flush the final page if any content was drawn or if the document was completely blank
     if has_content or not pages:
         flush_page()
     return pages, [f'{source_name}: rendered with built-in DOCX fallback (install LibreOffice for exact Word formatting).']
@@ -315,11 +366,17 @@ def _render_docx_fallback(
 # --------------------------------------------------------------------------- Pure-Python PPTX fallback
 def _render_pptx_shape(shape, canvas: Image.Image, draw: ImageDraw.ImageDraw, sx: float, sy: float,
                        ox: int, oy: int, limits: Limits, txt_lines: list[str]) -> None:
+    """Recursively draw a PowerPoint shape (group, picture, table, or text box) onto a slide canvas.
+
+    Exists so the pure-Python PPTX fallback preserves spatial layout and extracts text.
+    """
+    # Recurse into grouped shapes while keeping slide-level EMU-to-pixel coordinates
     if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
         for sub in shape.shapes:
             _render_pptx_shape(sub, canvas, draw, sx, sy, ox, oy, limits, txt_lines)
         return
 
+    # Convert PowerPoint EMU coordinates into scaled canvas pixel coordinates
     x = ox + int((shape.left or 0) * sx)
     y = oy + int((shape.top or 0) * sy)
     w = max(20, int((shape.width or 0) * sx))
@@ -327,6 +384,7 @@ def _render_pptx_shape(shape, canvas: Image.Image, draw: ImageDraw.ImageDraw, sx
 
     if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
         try:
+            # Decode embedded slide image under pixel-bomb limits and paste at scaled bounds
             old_max = Image.MAX_IMAGE_PIXELS
             Image.MAX_IMAGE_PIXELS = limits.max_image_pixels
             try:
@@ -348,6 +406,7 @@ def _render_pptx_shape(shape, canvas: Image.Image, draw: ImageDraw.ImageDraw, sx
         return
 
     if getattr(shape, 'has_table', False):
+        # Render slide tables as a grid and append pipe-separated row text
         tbl = shape.table
         n_rows = len(tbl.rows)
         n_cols = max(1, len(tbl.columns))
@@ -374,6 +433,7 @@ def _render_pptx_shape(shape, canvas: Image.Image, draw: ImageDraw.ImageDraw, sx
         return
 
     if getattr(shape, 'has_text_frame', False):
+        # Render text boxes and placeholders within their scaled bounding box
         t = shape.text_frame.text.strip()
         if t:
             txt_lines.append(t)
@@ -394,6 +454,10 @@ def _render_pptx_fallback(
     limits: Limits,
     max_pages_budget: int | None = None,
 ) -> tuple[list[Page], list[str]]:
+    """Render a PPTX deck to per-slide PNGs and extracted text using pure Python.
+
+    Exists as a fallback when neither LibreOffice nor PowerPoint COM is available.
+    """
     prs = Presentation(src_path)
     n_slides = len(prs.slides)
     if n_slides == 0:
@@ -402,6 +466,7 @@ def _render_pptx_fallback(
     if n_slides > budget:
         raise IngestError(f'"{source_name}" has {n_slides} slides, exceeding limit of {budget}.')
 
+    # Scale slide dimensions to a 1920px-wide canvas while preserving aspect ratio
     W = 1920
     header_h = 76
     slide_w = float(prs.slide_width or 9144000)
@@ -416,6 +481,7 @@ def _render_pptx_fallback(
         draw = ImageDraw.Draw(canvas)
         draw_page_header(draw, W, source_name, f'Slide {s_idx} of {n_slides}', header_h=header_h)
         txt_lines: list[str] = []
+        # Sort shapes top-to-bottom, left-to-right so extracted text reads in natural order
         shapes = sorted(slide.shapes, key=lambda sh: (int(sh.top or 0), int(sh.left or 0)))
         for sh in shapes:
             _render_pptx_shape(sh, canvas, draw, sx, sy, 0, header_h, limits, txt_lines)
@@ -454,6 +520,12 @@ def ingest_office(
     max_pages_budget: int | None = None,
     enable_com: bool = True,
 ) -> tuple[list[Page], list[str]]:
+    """Ingest DOC/DOCX/PPT/PPTX files using LibreOffice, MS Office COM, or pure-Python fallback.
+
+    Exists to provide a unified, security-checked Office adapter that prefers exact
+    PDF conversion engines and degrades gracefully to pure-Python rendering for OOXML.
+    """
+    # Validate OOXML ZIP containers before passing them to any Office engine or parser
     if source_type in ('docx', 'pptx'):
         check_ooxml_zip(src_path, limits)
 
@@ -469,11 +541,13 @@ def ingest_office(
                 pdf_path, source_name, out_dir, start_index,
                 limits=limits, source_type=source_type, max_pages_budget=max_pages_budget,
             )
+            # Relabel generic PDF page refs as Slide/Page to match the original Office format
             label = 'Slide' if source_type in ('ppt', 'pptx') else 'Page'
             for p in pages:
                 p.source_ref = f'{label} {p.pdf_page} of {len(pages)}'
             return pages, pnotes
         except IngestError:
+            # Propagate hard ingest/budget errors rather than masking them with a fallback
             raise
         except Exception as e:
             notes.append(f'{source_name}: LibreOffice conversion failed ({e}), trying fallback.')
@@ -508,6 +582,7 @@ def ingest_office(
         )
         return pages, notes + fnotes
 
+    # Legacy binary .doc/.ppt formats cannot be rendered without LibreOffice or MS Office
     raise IngestError(
         f'Legacy .{source_type} file "{source_name}" requires LibreOffice or Microsoft Office installed. '
         f'Please save it as .{source_type}x or .pdf and upload again.'

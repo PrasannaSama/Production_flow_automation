@@ -54,6 +54,7 @@ def products_missing_price_source(products):
 
 
 def _product_code(product):
+    """Return the best available human-readable identifier for error reporting."""
     return (product.get('detected_code') or (product.get('specs') or {}).get('Model')
             or product.get('model') or product.get('sku', 'UNKNOWN'))
 
@@ -85,10 +86,12 @@ def count_upload_statuses(results):
 
 
 def _log_path(out_dir):
+    """Return the path to the per-job CSV upload log."""
     return os.path.join(out_dir, 'results.csv')
 
 
 def already_created(out_dir, sku):
+    """Check results.csv so resumed live uploads do not recreate already-uploaded SKUs."""
     p = _log_path(out_dir)
     if not os.path.exists(p):
         return False
@@ -101,6 +104,7 @@ def already_created(out_dir, sku):
 
 
 def _log(out_dir, sku, title, status):
+    """Append a single product's upload outcome to results.csv, writing headers on first creation."""
     p = _log_path(out_dir)
     new = not os.path.exists(p)
     with open(p, 'a', newline='', encoding='utf8') as f:
@@ -126,7 +130,9 @@ def _open(page, url, tries=3):
 
 
 def _login(page, ctx, email, password, auth_file):
+    """Ensure the browser context is authenticated on HinchMart, signing in and saving state if needed."""
     _open(page, f'{BASE}/seller/products/add')
+    # Give client-side auth redirects a moment to settle before assuming we are logged out.
     if '/login' in page.url:
         try:
             page.wait_for_url(lambda url: '/login' not in url, timeout=8000)
@@ -148,6 +154,7 @@ def _login(page, ctx, email, password, auth_file):
 
 
 def _start_browser_context(pw, headless, auth_file, email, password):
+    """Launch Chromium, load saved storage_state if present, and verify login."""
     browser = pw.chromium.launch(headless=headless)
     try:
         ctx = browser.new_context(storage_state=auth_file) if os.path.exists(auth_file) else browser.new_context()
@@ -166,12 +173,14 @@ def _start_browser_context(pw, headless, auth_file, email, password):
 
 
 def _restart_browser_context(pw, browser, headless, auth_file, email, password):
+    """Recover from a crashed browser/context by closing the old instance and starting fresh."""
     if browser.is_connected():
         browser.close()
     return _start_browser_context(pw, headless, auth_file, email, password)
 
 
 def _wait_for_product_creation(page, error_screenshot, timeout=15000):
+    """Wait for form submission to navigate away from /products/add, or capture validation errors."""
     try:
         page.wait_for_url(
             lambda url: '/products/add' not in str(url),
@@ -180,6 +189,7 @@ def _wait_for_product_creation(page, error_screenshot, timeout=15000):
         )
     except PlaywrightTimeoutError:
         try:
+            # Scroll to top so inline validation alerts are visible in the full-page screenshot.
             page.evaluate('window.scrollTo(0, 0)')
         except Exception:
             pass
@@ -196,6 +206,7 @@ def _wait_for_product_creation(page, error_screenshot, timeout=15000):
 
 
 def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_prices=False):
+    """Populate the HinchMart Add Product form for one product, screenshot it, and optionally submit."""
     cat = p.get('catalog') or {}
     if not (cat.get('category') and cat.get('subcategory') and cat.get('brand')):
         raise ValueError('Category / Subcategory / Brand not chosen')
@@ -222,6 +233,7 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
             f'Product form did not load (combobox timeout at {cur_url}, title={cur_title!r}): {e}'
         ) from e
 
+    # Select cascading Category -> Subcategory -> Brand dropdowns, waiting for dependent options to load.
     combo = lambda i: page.get_by_role('combobox').nth(i)
     combo(0).select_option(cat['category'])
     combo(1).locator(f'option[value="{cat["subcategory"]}"]').wait_for(state='attached', timeout=15000)
@@ -231,6 +243,7 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
 
     page.get_by_role('textbox', name='e.g. Tata Tiscon 550D TMT').fill(p['title'])
     page.get_by_role('textbox', name='SKU-').fill(p['sku'])
+    # Re-validate price right before filling the form so unconfirmed prices can never be submitted.
     price, err = validate_product_price(
         p, require_price_source=not dry_run, confirm_prices=confirm_prices,
     )
@@ -244,6 +257,7 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
     combo(3).select_option(p.get('unit') or 'Pieces')
     page.get_by_role('spinbutton', name='0', exact=True).fill(str(p.get('stock') or 100))
 
+    # Add one specification row per non-empty spec entry, then fill key/value pairs in order.
     specs = [(k, v) for k, v in (p.get('specs') or {}).items() if v not in (None, '')]
     for _ in specs:
         page.get_by_role('button', name='Add Specification').click()
@@ -251,6 +265,7 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
         page.get_by_role('textbox', name='e.g. Grade, Packaging,').nth(i).fill(str(k))
         page.get_by_role('textbox', name='e.g. PPC Grade, 50 kg HDPE Bag').nth(i).fill(str(v))
 
+    # Upload the active main image first, followed by any secondary listing images (info/room).
     import image_tools as imt
     image_paths = []
     active = imt.active_image_path(base_dir, p)
@@ -278,6 +293,7 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
 
     page.get_by_role('textbox', name='Enter structural specs,').fill(p.get('description') or '')
 
+    # Always save a pre-submit screenshot for auditability, then stop here in dry-run mode.
     os.makedirs(shots_dir, exist_ok=True)
     page.screenshot(path=os.path.join(shots_dir, f'{p["sku"]}.png'), full_page=True)
     if dry_run:
@@ -292,6 +308,7 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
 def upload_products(products, email, password, out_dir='.', dry_run=True, headless=True,
                     default_price=None, on_progress=None, confirm_prices=False, auth_file=None):
     """Returns a list of {'sku','title','status'}. on_progress(i, n, sku, status) is called after each product."""
+    # Fail fast before launching Playwright if any included product lacks a valid/confirmed price.
     blocked = validate_upload_prices(
         products, require_price_source=not dry_run, confirm_prices=confirm_prices,
     )
@@ -321,6 +338,7 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                         try:
                             page = ctx.new_page()
                         except PlaywrightError:
+                            # Context can close unexpectedly on long runs; restart and retry page creation.
                             browser, ctx = _restart_browser_context(
                                 pw, browser, headless, auth_file, email, password,
                             )
@@ -331,6 +349,7 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                                 confirm_prices=confirm_prices,
                             )
                         except RuntimeError as e:
+                            # If the session expired mid-batch, re-authenticate once and retry this product.
                             if 'redirected to /login' in str(e) and email and password:
                                 _login(page, ctx, email, password, auth_file)
                                 status = _fill_product(
@@ -340,6 +359,7 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                             else:
                                 raise
                 except Exception as e:
+                    # Truncate Playwright's verbose call log so status cells stay readable.
                     status = 'ERROR ' + re.sub(r'\s+', ' ', str(e)).split('Call log')[0][:160]
                 try:
                     _log(out_dir, p['sku'], p['title'], status)

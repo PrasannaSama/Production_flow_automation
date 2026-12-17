@@ -28,19 +28,23 @@ FONT_BOLD = ['C:/Windows/Fonts/arialbd.ttf', '/usr/share/fonts/truetype/dejavu/D
 FONT_REG = ['C:/Windows/Fonts/arial.ttf', '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf']
 
 def font(size, bold=False):
+    """Load a TrueType font from known Windows/Linux paths, falling back to Pillow's default."""
     for p in (FONT_BOLD if bold else FONT_REG):
         if os.path.exists(p):
             return ImageFont.truetype(p, size)
     return ImageFont.load_default()
 
 def trim_white(img, tol=245):
+    """Crop white outer margins from a product photo so it fills infographic and texture frames."""
     a = np.array(img.convert('RGB'))
+    # Treat pixels with any channel below tol as non-white foreground content.
     mask = (a < tol).any(axis=2)
     ys, xs = np.where(mask)
     return img.crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
 
 # ---------------------------------------------------------------- placement suggestions
 def placements(p):
+    """Return suggested room placements, inferring sensible defaults from colour/title when omitted."""
     if p.get('placements'):
         return p['placements']
     c = (p.get('specs', {}).get('Colour', '') + ' ' + p.get('title', '')).lower()
@@ -51,38 +55,72 @@ def placements(p):
     return ['Living room feature wall', 'TV unit back panel', 'Study / office wall']
 
 def features(p):
-    s = p.get('specs', {})
+    """Derive concise bullet-point features from explicit/AI features first, then verified product specs."""
+    s = p.get('specs', {}) or {}
     f = []
+    seen = set()
+
+    def _add(item):
+        text = str(item or '').strip()
+        if text and text.lower() not in seen:
+            seen.add(text.lower())
+            f.append(text)
+
+    # Keep explicit AI-generated or user-entered features first so they are never crowded out.
+    for item in p.get('features') or []:
+        _add(item)
+
     st = s.get('Style')
-    if st: f.append(f'{st} design')
+    if st:
+        _add(f'{st} design')
     try:
+        # Convert mm dimensions to sq ft coverage and imperial width/length for buyer readability.
         w, l = float(s['Width(mm)']), float(s['Length(mm)'])
-        f.append(f'Covers {w * l / 92903:.0f} sq ft per panel')
-        f.append(f'{w / 25.4:.0f} in wide x {l / 304.8:.0f} ft long')
+        _add(f'Covers {w * l / 92903:.0f} sq ft per panel')
+        _add(f'{w / 25.4:.0f} in wide x {l / 304.8:.0f} ft long')
     except (KeyError, ValueError):
-        pass
-    if s.get('Thickness(mm)'): f.append(f"{s['Thickness(mm)']} mm thickness")
-    f += p.get('features', [])            # extra facts added by a person / the web-enrichment step
+        if s.get('Size'):
+            _add(f"Size: {s['Size']}")
+    if s.get('Thickness(mm)'):
+        _add(f"{s['Thickness(mm)']} mm thickness")
+    if s.get('Material'):
+        _add(f"Material: {s['Material']}")
+    if s.get('Finish'):
+        _add(f"{s['Finish']} finish")
+    if s.get('Pattern'):
+        _add(f"{s['Pattern']} pattern")
+    if s.get('Colour'):
+        _add(f"Colour: {s['Colour']}")
+    if s.get('Pack Size'):
+        _add(f"Pack size: {s['Pack Size']}")
+    if len(f) < 3 and s.get('Model'):
+        _add(f"Model: {s['Model']}")
+    if len(f) < 3 and p.get('brand'):
+        _add(f"Brand: {p['brand']}")
     return f[:7]
 
 # ---------------------------------------------------------------- 1) features + specifications image
 def infographic(p, product_img_path, out):
+    """Render a 1000x1000 specification and key-features infographic image for a product."""
     S = 1000
     img = Image.new('RGB', (S, S), 'white')
     d = ImageDraw.Draw(img)
     NAVY, GOLD, GREY = (22, 30, 46), (201, 150, 28), (90, 95, 105)
+    # Draw the top header banner and gold accent rule.
     d.rectangle([0, 0, S, 130], fill=NAVY)
     y = 22
     for line in textwrap.wrap(p['title'].split(' (')[0], 46)[:2]:
         d.text((40, y), line, font=font(34, True), fill='white'); y += 44
     d.rectangle([0, 130, S, 138], fill=GOLD)
 
+    # Paste the trimmed product photo on the left side with a subtle border.
     if product_img_path and os.path.isfile(product_img_path):
         prod = trim_white(Image.open(product_img_path))
         prod.thumbnail((420, 640))
         img.paste(prod, (40, 170))
         d.rectangle([40 - 2, 170 - 2, 40 + prod.width + 1, 170 + prod.height + 1], outline=(220, 220, 220), width=2)
 
+    # Build the right-hand specifications table from structured product specs.
     x0, y = 510, 168
     d.text((x0, y), 'SPECIFICATIONS', font=font(26, True), fill=GOLD); y += 40
     s = p.get('specs', {})
@@ -98,6 +136,7 @@ def infographic(p, product_img_path, out):
     for k, v in s.items():
         if k not in ('Model', 'Width(mm)', 'Length(mm)', 'Thickness(mm)', 'Colour') and v:
             rows.append((k, v))
+    # Render up to 7 spec rows with alternating light-grey striping.
     for i, (k, v) in enumerate(rows[:7]):
         if i % 2 == 0: d.rectangle([x0 - 10, y - 4, S - 30, y + 44], fill=(246, 247, 249))
         d.text((x0, y + 6), k, font=font(22, True), fill=NAVY)
@@ -106,12 +145,23 @@ def infographic(p, product_img_path, out):
             d.text((x0 + 150, y + 6 + j * 22 - (11 if len(vv) > 1 else 0) + (6 if len(vv) > 1 else 0)), t, font=font(21), fill=GREY)
         y += 52
 
-    y += 18
-    d.text((x0, y), 'KEY FEATURES', font=font(26, True), fill=GOLD); y += 40
-    for f in features(p)[:5]:
-        d.ellipse([x0, y + 8, x0 + 12, y + 20], fill=GOLD)
-        d.text((x0 + 26, y), f, font=font(22), fill=NAVY); y += 36
+    # Render bulleted key features below the specs table, wrapping long lines and staying above the footer strip.
+    feats = features(p)[:5]
+    if feats and y < 770:
+        y += 18
+        d.text((x0, y), 'KEY FEATURES', font=font(26, True), fill=GOLD); y += 40
+        for f in feats:
+            wrapped = textwrap.wrap(str(f), 34)[:2]
+            needed = 28 * max(1, len(wrapped)) + 8
+            if y + needed > 820:
+                break
+            d.ellipse([x0, y + 8, x0 + 12, y + 20], fill=GOLD)
+            for line in wrapped:
+                d.text((x0 + 26, y), line, font=font(22), fill=NAVY)
+                y += 28
+            y += 8
 
+    # Draw the bottom "IDEAL FOR" strip and brand footer.
     d.rectangle([0, 830, S, 920], fill=(246, 247, 249))
     d.text((40, 842), 'IDEAL FOR', font=font(22, True), fill=GOLD)
     d.text((40, 874), '  |  '.join(placements(p)), font=font(24, True), fill=NAVY)
@@ -141,6 +191,7 @@ def wall_texture(product_img_path, wall_w_ft, wall_h_ft, px_per_ft=140):
     return tex[:int(wall_h_ft * px_per_ft), :int(wall_w_ft * px_per_ft)]
 
 def room_image(product_img_path, room_path, cfg, out):
+    """Warp the tiled product texture onto a room's wall quad and blend with room lighting/occlusion."""
     room = cv2.cvtColor(cv2.imread(room_path), cv2.COLOR_BGR2RGB)
     H, W = room.shape[:2]
     quad = np.float32(cfg['wall_quad'])
@@ -148,9 +199,11 @@ def room_image(product_img_path, room_path, cfg, out):
     hft = cfg.get('wall_height_ft', wft * 0.62)
     tex = wall_texture(product_img_path, wft, hft)
     th, tw = tex.shape[:2]
+    # Compute perspective transform from texture rectangle to the room's wall quad.
     M = cv2.getPerspectiveTransform(np.float32([[0, 0], [tw, 0], [tw, th], [0, th]]), quad)
     warped = cv2.warpPerspective(tex, M, (W, H), flags=cv2.INTER_AREA)
     mask = cv2.warpPerspective(np.full((th, tw), 255, np.uint8), M, (W, H))
+    # Intersect with optional foreground mask so furniture (sofa, TV, plant) stays in front of the wall.
     if cfg.get('mask'):
         mp = os.path.join(os.path.dirname(room_path), cfg['mask'])
         m2 = cv2.resize(cv2.imread(mp, 0), (W, H))
@@ -161,12 +214,14 @@ def room_image(product_img_path, room_path, cfg, out):
     ref = np.median(shade[inside]) if inside.any() else 128
     gain = np.clip(shade / max(ref, 1), 0.75, 1.15)[..., None]
     lit = np.clip(warped.astype(np.float32) * gain, 0, 255)
+    # Feather the mask edges slightly to avoid harsh cutout seams.
     a = (cv2.GaussianBlur(mask, (5, 5), 0).astype(np.float32) / 255.0)[..., None]
     comp = room.astype(np.float32) * (1 - a) + lit * a
     Image.fromarray(comp.astype(np.uint8)).save(out)
 
 # ---------------------------------------------------------------- demo room (only for testing the pipeline)
 def make_demo_room(folder='rooms'):
+    """Generate a synthetic living-room image, occlusion mask, and wall-quad JSON for local testing."""
     os.makedirs(folder, exist_ok=True)
     W, H = 1600, 1000
     im = Image.new('RGB', (W, H), (232, 226, 216)); d = ImageDraw.Draw(im)
@@ -194,6 +249,7 @@ def make_demo_room(folder='rooms'):
 
 def add_extra_images(products, base_dir, rooms_dir='rooms', info=True, room=True, only=None):
     """Adds <stem>_info.png and <stem>_room.png after each product's main image (used by the app)."""
+    # Discover room photos that have a paired JSON config (excluding mask images).
     rooms = [(f, json.load(open(os.path.splitext(f)[0] + '.json')))
              for f in sorted(glob.glob(os.path.join(rooms_dir, '*.*')))
              if f.lower().endswith(('.jpg', '.jpeg', '.png')) and 'mask' not in f.lower()
@@ -201,6 +257,7 @@ def add_extra_images(products, base_dir, rooms_dir='rooms', info=True, room=True
     for n, p in enumerate(products):
         if only and p['sku'] != only or not p.get('include', True):
             continue
+        # Strip previously generated _info/_room images so we always start from the real product photo.
         source_imgs = [
             im for im in (p.get('images') or [])
             if not os.path.basename(im).lower().endswith(('_info.png', '_room.png'))
@@ -227,6 +284,7 @@ def add_extra_images(products, base_dir, rooms_dir='rooms', info=True, room=True
             rel = f'images/{stem}_info.png'
             infographic(p, main_img if has_main else None, os.path.join(base_dir, rel)); outs.append(rel)
         if rooms and has_main:
+            # Round-robin across available room templates for visual variety.
             rf, cfg = rooms[n % len(rooms)]
             rel = f'images/{stem}_room.png'
             room_image(main_img, rf, cfg, os.path.join(base_dir, rel)); outs.append(rel)
@@ -234,6 +292,7 @@ def add_extra_images(products, base_dir, rooms_dir='rooms', info=True, room=True
     return products
 
 def main():
+    """CLI entry point for generating infographic and room-preview images from products.json."""
     ap = argparse.ArgumentParser()
     ap.add_argument('--products', default='products.json')
     ap.add_argument('--rooms', default='rooms')

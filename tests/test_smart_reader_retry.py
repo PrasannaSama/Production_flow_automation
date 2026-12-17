@@ -134,3 +134,19 @@ def test_concurrency_limit_respected(tmp_path):
     )
     assert len(prods) == 3
     assert active['max'] <= 2
+
+
+def test_misclassified_lifestyle_photo_page_recovers_via_local_fallback(tmp_path):
+    pdf = fixtures.make_catalog_pdf(str(tmp_path / 'cat.pdf'))
+    job = ingest.build_job([ingest.FileInput(name='cat.pdf', path=pdf)], str(tmp_path / 'work'))
+
+    def misclassify(_img, _prompt):
+        return json.dumps({'page_type': 'lifestyle_photo', 'products': []})
+
+    prods, notes = smart_reader.read_pages(
+        job, provider='openai', brand='Acme', pages=[2],
+        ask=misclassify, max_attempts=1, max_concurrency=1,
+        fallback_local=True, sleep_fn=lambda _: None,
+    )
+    assert [p['specs']['Model'] for p in prods] == ['GL-3007', 'GL-3008']
+    assert any('local' in n.lower() for n in notes)

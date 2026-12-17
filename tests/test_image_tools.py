@@ -147,3 +147,29 @@ def test_add_extra_images_does_not_nest_info_image_on_repeat(tmp_path):
     make_images.add_extra_images([p], str(tmp_path), info=True, room=False)
     assert p['images'] == ['images/PLANKS-JRG30-1_info.png']
     assert not (tmp_path / 'images' / 'PLANKS-JRG30-1_info_info.png').exists()
+
+
+def test_make_images_features_prioritizes_explicit_and_falls_back_to_specs(tmp_path):
+    p_explicit = {
+        'sku': 'SKU-1',
+        'title': 'Acme Panel',
+        'brand': 'Acme',
+        'specs': {'Style': 'Gold Line', 'Width(mm)': '305', 'Length(mm)': '3048', 'Thickness(mm)': '10'},
+        'features': ['Water-resistant surface', 'Easy click-lock edge'],
+    }
+    feats = make_images.features(p_explicit)
+    assert feats[:2] == ['Water-resistant surface', 'Easy click-lock edge']
+
+    p_specs_only = {
+        'sku': 'SKU-2',
+        'title': 'PLANKS Moulding07 JRG30-1',
+        'brand': 'PLANKS',
+        'specs': {'Model': 'JRG30-1', 'Material': 'WPC', 'Colour': 'Teak'},
+        'features': [],
+    }
+    fallback_feats = make_images.features(p_specs_only)
+    assert 'Material: WPC' in fallback_feats
+    assert 'Colour: Teak' in fallback_feats
+    out_png = str(tmp_path / 'SKU-2_info.png')
+    make_images.infographic(p_specs_only, None, out_png)
+    assert os.path.isfile(out_png)

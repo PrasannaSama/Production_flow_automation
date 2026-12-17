@@ -89,3 +89,28 @@ def test_unrelated_bad_request_is_not_retried(monkeypatch):
             Image.new('RGB', (16, 16), 'white'), 'return JSON',
         )
     assert len(calls) == 1
+
+
+def test_build_prompt_and_apply_ai_include_technical_specs():
+    product = {
+        'sku': 'PLANKS-JRG30-1',
+        'brand': 'PLANKS',
+        'unit': 'Pieces',
+        'title': 'PLANKS Moulding07 JRG30-1',
+        'specs': {'Model': 'JRG30-1', 'Material': 'WPC', 'Size': '1220 x 2440 mm'},
+        'features': ['Interlocking edge'],
+    }
+    prompt = ai_assist.build_prompt(product)
+    assert 'Material: WPC' in prompt
+    assert '3-5 detailed technical sentences' in prompt
+
+    updated = ai_assist.apply_ai(product, {
+        'colour': 'Teak Brown',
+        'finish': 'matte',
+        'pattern': 'fluted',
+        'features': ['Vertical fluted ribs'],
+        'description': 'Teak brown fluted wall panel for interior accent walls.',
+    })
+    assert 'Material: WPC' in updated['description']
+    assert 'Model: JRG30-1' in updated['description']
+    assert 'Vertical fluted ribs' in updated['features']

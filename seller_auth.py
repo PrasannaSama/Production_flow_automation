@@ -14,6 +14,7 @@ from playwright.sync_api import sync_playwright
 
 BASE = 'https://hinchmart-seller-updated.vercel.app'
 DEFAULT_SESSION_TTL = 12 * 3600  # 12 hours
+# Strict regexes prevent path traversal via crafted seller or job identifiers.
 _SELLER_ID_RE = re.compile(r'^seller_[0-9a-f]{12}$')
 _JOB_ID_RE = re.compile(r'^[A-Za-z0-9_-]{4,80}$')
 
@@ -28,6 +29,8 @@ class WorkspaceError(Exception):
 
 @dataclass
 class SellerSession:
+    """In-memory handle for an authenticated seller's encrypted browser session."""
+
     seller_id: str
     email: str
     authenticated_at: float
@@ -37,6 +40,7 @@ class SellerSession:
 
 
 def derive_seller_id(email: str) -> str:
+    """Hash a normalized seller email into a deterministic, filesystem-safe workspace ID."""
     clean = (email or '').strip().lower()
     if not clean or '@' not in clean:
         raise AuthError('Please enter a valid seller email address.')
@@ -45,6 +49,7 @@ def derive_seller_id(email: str) -> str:
 
 
 def _encrypt_state(raw_json: bytes, key: bytes) -> bytes:
+    """Encrypt Playwright storage_state JSON bytes with an ephemeral Fernet key."""
     if not key:
         raise AuthError('Missing encryption key.')
     try:
@@ -54,6 +59,7 @@ def _encrypt_state(raw_json: bytes, key: bytes) -> bytes:
 
 
 def _decrypt_state(blob: bytes, key: bytes, ttl_seconds: int | None = None) -> bytes:
+    """Decrypt and TTL-verify a stored Playwright storage_state blob."""
     if not key:
         raise AuthError('Missing encryption key. Please sign in again.')
     try:
@@ -63,10 +69,12 @@ def _decrypt_state(blob: bytes, key: bytes, ttl_seconds: int | None = None) -> b
 
 
 def get_seller_root(work_root: str, seller_id: str) -> str:
+    """Resolve and create the isolated root directory for a validated seller_id."""
     if not _SELLER_ID_RE.match(seller_id or ''):
         raise WorkspaceError(f'Invalid seller identifier: {seller_id!r}')
     root = os.path.realpath(os.path.join(work_root, 'sellers', seller_id))
     sellers_base = os.path.realpath(os.path.join(work_root, 'sellers'))
+    # Ensure symlinks or relative segments cannot escape the shared sellers base directory.
     if os.path.commonpath([sellers_base, root]) != sellers_base:
         raise WorkspaceError('Seller root escapes workspace.')
     os.makedirs(root, exist_ok=True)
@@ -74,12 +82,14 @@ def get_seller_root(work_root: str, seller_id: str) -> str:
 
 
 def get_seller_jobs_root(work_root: str, seller_id: str) -> str:
+    """Return the jobs subdirectory inside an authenticated seller's workspace."""
     jobs_root = os.path.join(get_seller_root(work_root, seller_id), 'jobs')
     os.makedirs(jobs_root, exist_ok=True)
     return jobs_root
 
 
 def validate_seller_path(work_root: str, seller_id: str, target_path: str) -> str:
+    """Verify that target_path resolves strictly inside the seller's workspace root."""
     seller_root = get_seller_root(work_root, seller_id)
     real_target = os.path.realpath(target_path)
     if os.path.commonpath([seller_root, real_target]) != seller_root:
@@ -88,6 +98,7 @@ def validate_seller_path(work_root: str, seller_id: str, target_path: str) -> st
 
 
 def validate_job_dir(work_root: str, seller_id: str, job_id: str) -> str:
+    """Validate a job_id format and return its isolated directory path under the seller's jobs root."""
     if not _JOB_ID_RE.match(job_id or ''):
         raise WorkspaceError(f'Invalid job ID: {job_id!r}')
     jobs_root = get_seller_jobs_root(work_root, seller_id)
@@ -96,11 +107,13 @@ def validate_job_dir(work_root: str, seller_id: str, job_id: str) -> str:
 
 
 def new_job_id(label: str = 'job') -> str:
+    """Generate a unique, URL/filesystem-safe job identifier from an optional label."""
     safe = re.sub(r'[^A-Za-z0-9_-]+', '_', (label or 'job')).strip('_')[:32] or 'job'
     return f'{safe}_{uuid.uuid4().hex[:8]}'
 
 
 def is_session_expired(session: SellerSession | None) -> bool:
+    """Check whether a SellerSession is missing or past its expiration timestamp."""
     if session is None:
         return True
     return time.time() >= session.expires_at
@@ -120,6 +133,7 @@ def authenticate_seller(
         raise AuthError('Please enter both your HinchMart seller email and password.')
 
     seller_id = derive_seller_id(email_clean)
+    # Allow tests to inject a mock Playwright factory instead of launching Chromium.
     pw_factory = _playwright_factory or sync_playwright
 
     with pw_factory() as pw:
@@ -127,6 +141,7 @@ def authenticate_seller(
         ctx = browser.new_context()
         page = ctx.new_page()
         try:
+            # Navigating to a protected seller route triggers the portal login flow if unauthenticated.
             page.goto(f'{BASE}/seller/products/add', wait_until='domcontentloaded', timeout=timeout_ms)
             if '/login' in page.url:
                 page.get_by_role('textbox', name='seller@example.com').fill(email_clean)
@@ -137,6 +152,7 @@ def authenticate_seller(
                 except Exception as e:
                     raise AuthError('Login failed or timed out. Check your email and password.') from e
                 try:
+                    # Wait briefly for post-login cookies/localStorage to settle before capturing state.
                     page.wait_for_load_state('networkidle', timeout=10000)
                 except Exception:
                     pass
@@ -206,6 +222,7 @@ def temporary_storage_state(session: SellerSession):
 
 
 def logout_seller(session: SellerSession | None) -> None:
+    """Remove the seller's persisted encrypted session file on sign-out."""
     if session is None:
         return
     try:

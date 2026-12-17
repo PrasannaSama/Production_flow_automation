@@ -122,3 +122,19 @@ def test_fetch_text_blocks_ssrf_private_ips_and_redirects():
         return [(2, 1, 6, '', ('10.0.0.5', port))]
 
     assert web_price.fetch_text('https://rebind.example.com/p', _resolver=evil_dns) == ''
+
+
+def test_exact_match_accepts_unitless_currency_next_to_code():
+    p = _prod(brand='PLANKS', model='JRG30-1', sku='PLANKS-JRG30-1', title='PLANKS Moulding07 JRG30-1', dims=(0, 0))
+    p['specs'] = {'Model': 'JRG30-1'}
+
+    def unitless_search(q):
+        return [
+            {'title': 'PLANKS JRG30-1', 'href': 'https://s1.example/a', 'body': 'PLANKS JRG30-1 ₹450'},
+            {'title': 'PLANKS JRG30-1', 'href': 'https://s2.example/b', 'body': 'PLANKS JRG30-1 Rs. 470'},
+        ]
+
+    res = web_price.lookup_product(p, search=unitless_search, fetch=False, pause=0)
+    assert res['tier'] == 'exact'
+    assert res['price'] == 460.0
+    assert res['confidence'] == 'exact'

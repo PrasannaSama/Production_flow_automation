@@ -19,15 +19,17 @@ UA = 'Mozilla/5.0 (compatible; SellerTool price check; low volume)'
 UNIT_WORDS = r'(piece|pieces|pcs|pc|nos|sq\.?\s*ft|sqft|square\s*feet|sq\.?\s*m|sqm|square\s*met(?:er|re)s?|box|kg|met(?:er|re)|mtr|rft|running\s*feet|sheet|set|roll|unit)'
 CUR = r'(?:₹|Rs\.?|INR)'
 NUM = r'(\d[\d,]*(?:\.\d+)?)'
-PRICE_RE = re.compile(CUR + r'\s*' + NUM + r'(?:\s*(?:-|–|to)\s*' + CUR + r'?\s*' + NUM + r')?\s*(?:/|per|\s)\s*' + UNIT_WORDS + r'?', re.I)
+PRICE_RE = re.compile(CUR + r'\s*' + NUM + r'(?:\s*(?:-|–|to)\s*' + CUR + r'?\s*' + NUM + r')?(?:\s*(?:/|per|\s)\s*' + UNIT_WORDS + r')?', re.I)
 PRICE_RE2 = re.compile(NUM + r'\s*INR\s*/\s*' + UNIT_WORDS, re.I)       # "1000.00 INR / Piece"
 
 
 def _n(s):
+    """Strip non-alphanumeric characters and uppercase for code normalization."""
     return re.sub(r'[^A-Z0-9]', '', str(s).upper())
 
 
 def _num(s):
+    """Parse a comma-formatted numeric string into a float, returning None on failure."""
     try:
         return float(str(s).replace(',', ''))
     except ValueError:
@@ -35,6 +37,7 @@ def _num(s):
 
 
 def unit_kind(u):
+    """Canonicalize raw unit strings into 'piece', 'sqft', 'sqm', or a lowercase fallback."""
     u = (u or '').lower().replace(' ', '').replace('.', '')
     if u in ('piece', 'pieces', 'pcs', 'pc', 'nos', 'unit'): return 'piece'
     if u in ('sqft', 'squarefeet'): return 'sqft'
@@ -45,12 +48,14 @@ def unit_kind(u):
 def extract_prices(text):
     """[{'amount': 220.0, 'unit': 'piece'|'sqft'|'sqm'|other|None, 'pos': index}] - ranges give two entries."""
     out = []
+    # Match currency-prefixed prices (including "low - high" ranges) and filter out implausible outliers.
     for m in PRICE_RE.finditer(text):
         unit = unit_kind(m.group(3))
         for g in (1, 2):
             v = _num(m.group(g)) if m.group(g) else None
             if v and 5 <= v <= 500000:
                 out.append({'amount': v, 'unit': unit, 'pos': m.start()})
+    # Match "<amount> INR / <unit>" formats common on B2B supplier portals.
     for m in PRICE_RE2.finditer(text):
         v = _num(m.group(1))
         if v and 5 <= v <= 500000:
@@ -59,6 +64,7 @@ def extract_prices(text):
 
 
 def panel_dims_mm(p):
+    """Extract (length_mm, width_mm) from product specs or fallback to parsing the title."""
     s = p.get('specs', {})
     try:
         return float(s['Length(mm)']), float(s['Width(mm)'])
@@ -69,6 +75,7 @@ def panel_dims_mm(p):
 
 
 def area_sqft(dims):
+    """Convert (length_mm, width_mm) to square feet for per-area price conversion."""
     return dims[0] * dims[1] / 92903.04 if dims else None
 
 
@@ -85,6 +92,7 @@ def sizes_in_text(text):
 
 
 def size_matches(text, dims, tol=0.06):
+    """Check whether any dimension pair in text matches dims (in either orientation) within tolerance."""
     if not dims:
         return False
     for cands in sizes_in_text(text):
@@ -95,20 +103,23 @@ def size_matches(text, dims, tol=0.06):
     return False
 
 
-def to_piece(price, unit, area):
-    if unit == 'piece': return price
+def to_piece(price, unit, area, allow_unitless=False):
+    """Convert a price in piece, sqft, or sqm (or unitless when allowed) to a per-piece price."""
+    if unit == 'piece' or (allow_unitless and unit is None): return price
     if unit == 'sqft' and area: return price * area
     if unit == 'sqm' and area: return price * area * 10.7639
     return None
 
 
 def code_regex(code):
+    """Build a boundary-aware regex allowing flexible whitespace/punctuation between code segments."""
     toks = re.findall(r'[A-Za-z]+|\d+', code)
     return re.compile(r'(?<![A-Za-z0-9])' + r'[\s\-_/]*'.join(re.escape(t) for t in toks) + r'(?![A-Za-z0-9])', re.I)
 
 
 # ------------------------------------------------------------------ search + fetch (network)
 def search_web(query, n=10):
+    """Query DuckDuckGo (in-en region) and return normalized title/href/body hit dicts."""
     try:
         try:
             from ddgs import DDGS
@@ -121,7 +132,9 @@ def search_web(query, n=10):
 
 
 def fetch_text(url, limit=400_000, _resolver=None):
+    """Safely fetch and strip HTML text from a public URL after SSRF, domain, and robots.txt checks."""
     current = url
+    # Follow up to 4 manual redirects so every hop is re-validated against SSRF/blocklist rules.
     for _ in range(4):
         try:
             parts = validate_url_syntax(current)
@@ -139,6 +152,8 @@ def fetch_text(url, limit=400_000, _resolver=None):
                 return ''
             req = urllib.request.Request(current, headers={'User-Agent': UA})
             class _NoRedir(urllib.request.HTTPRedirectHandler):
+                """Prevent urllib from auto-following redirects to unvalidated internal hosts."""
+
                 def redirect_request(self, req, fp, code, msg, headers, newurl):
                     return None
             opener = urllib.request.build_opener(_NoRedir())
@@ -158,6 +173,7 @@ def fetch_text(url, limit=400_000, _resolver=None):
             return ''
     else:
         return ''
+    # Strip non-visible script/style blocks before collapsing tags and whitespace.
     html = re.sub(r'(?is)<(script|style|noscript)[^>]*>.*?</\1>', ' ', html)
     return re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', html))
 
@@ -204,6 +220,7 @@ def lookup_product(p, query_name='', market=True, search=search_web, fetch=True,
     """Returns {'tier': 'exact'|'market'|'none', 'price', 'low', 'high', 'n', 'sources', 'uncertain', 'confidence', 'note'}."""
     cache = cache if cache is not None else {}
     def run(q):
+        """Fetch search results for q from cache or live search, throttling live requests."""
         if q not in cache:
             time.sleep(pause)
             cache[q] = search(q)
@@ -223,9 +240,10 @@ def lookup_product(p, query_name='', market=True, search=search_web, fetch=True,
                 if brx and not brx.search(txt):
                     continue
                 for m in crx.finditer(txt):
+                    # Inspect only a local character window around the matched code to avoid unrelated prices.
                     window_start, window_end = max(0, m.start() - 200), m.end() + 300
                     for pr in extract_prices(txt[window_start:window_end]):
-                        v = to_piece(pr['amount'], pr['unit'], area)
+                        v = to_piece(pr['amount'], pr['unit'], area, allow_unitless=True)
                         if v:
                             samples.append(round(v, 2)); srcs.append(url); break
                     else:
@@ -234,6 +252,7 @@ def lookup_product(p, query_name='', market=True, search=search_web, fetch=True,
             if len(samples) >= 3:
                 break
         if samples:
+            # Trim extreme outliers relative to the median before computing range and confidence.
             med = statistics.median(samples)
             keep = [s for s in samples if 0.4 * med <= s <= 2.5 * med] or samples
             low, high = min(keep), max(keep)
@@ -277,6 +296,7 @@ def lookup_product(p, query_name='', market=True, search=search_web, fetch=True,
 
 
 def lookup_all(products, query_name='', market=True, only_missing=True, cache_path=None, progress=None, search=search_web, fetch=True, pause=2.5):
+    """Run web price lookup across all included products, persisting query cache to disk if given."""
     cache = json.load(open(cache_path, encoding='utf8')) if cache_path and os.path.exists(cache_path) else {}
     todo = [p for p in products if p.get('include', True) and (not only_missing or not p.get('price_source'))]
     for i, p in enumerate(todo, 1):

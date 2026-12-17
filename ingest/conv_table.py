@@ -21,31 +21,49 @@ from .safe_zip import check_ooxml_zip
 
 @dataclass
 class SheetData:
+    """Normalized representation of a single spreadsheet/CSV sheet yielded by format adapters.
+
+    Exists so CSV, XLSX, and XLS parsers can share one downstream pagination and rendering pipeline.
+    """
+
     name: str
     rows: Iterator[list[str]]
     images_by_cell: dict[tuple[int, int], Image.Image]  # (0-based row, 0-based col) -> PIL Image
 
 
 def _fmt_cell(v) -> str:
+    """Format a raw cell value into a clean, single-line display string.
+
+    Exists to normalize None, booleans, whole/fractional floats, and multiline whitespace uniformly.
+    """
     if v is None:
         return ''
     if isinstance(v, bool):
         return 'TRUE' if v else 'FALSE'
     if isinstance(v, float):
+        # Drop trailing ".0" on integer-valued floats (common in Excel numeric cells)
         if v.is_integer():
             return str(int(v))
         return f'{v:.6g}'
     s = str(v).strip()
+    # Collapse internal newlines/tabs into single spaces so table rows render cleanly
     return re.sub(r'\s+', ' ', s)
 
 
 # --------------------------------------------------------------------------- CSV
 def detect_csv_encoding_and_delimiter(path: str) -> tuple[str, str]:
+    """Sniff a CSV file's text encoding (BOM/UTF-8/charset_normalizer) and field delimiter.
+
+    Exists because user-exported CSVs arrive in varied encodings (UTF-16, cp1252, UTF-8 BOM)
+    and regional delimiters (comma, semicolon, tab, pipe).
+    """
+    # Read up to 64 KiB for BOM, encoding, and delimiter heuristics
     with open(path, 'rb') as f:
         sample = f.read(65536)
     if not sample:
         raise IngestError('CSV file is empty.')
 
+    # Check explicit Unicode BOMs before attempting raw UTF-8 decoding
     encoding = None
     for bom, enc in (
         (b'\xef\xbb\xbf', 'utf-8-sig'),
@@ -60,12 +78,15 @@ def detect_csv_encoding_and_delimiter(path: str) -> tuple[str, str]:
 
     if encoding is None:
         try:
+            # Prefer strict UTF-8 if the sample decodes cleanly without errors
             sample.decode('utf-8')
             encoding = 'utf-8'
         except UnicodeDecodeError:
+            # Fall back to statistical charset detection, defaulting to Windows-1252
             best = cn_from_bytes(sample).best()
             encoding = best.encoding if best else 'cp1252'
 
+    # Take up to 20 non-empty lines to sniff the delimiter without reading the whole file
     text = sample.decode(encoding, errors='replace')
     lines = [ln for ln in text.splitlines() if ln.strip()][:20]
     sample_text = '\n'.join(lines)
@@ -77,6 +98,7 @@ def detect_csv_encoding_and_delimiter(path: str) -> tuple[str, str]:
         dialect = csv.Sniffer().sniff(sample_text, delimiters=',;\t|')
         delim = dialect.delimiter
     except csv.Error:
+        # Fall back to the most frequent candidate delimiter if Sniffer is inconclusive
         counts = {d: sum(ln.count(d) for ln in lines) for d in (',', ';', '\t', '|')}
         best_d = max(counts, key=counts.get)
         if counts[best_d] > 0:
@@ -86,9 +108,14 @@ def detect_csv_encoding_and_delimiter(path: str) -> tuple[str, str]:
 
 
 def _iter_csv_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
+    """Stream a CSV file as a single SheetData bounded by limits.table_max_rows.
+
+    Exists to adapt CSV files into the shared multi-sheet table ingest interface.
+    """
     enc, delim = detect_csv_encoding_and_delimiter(path)
 
     def _rows():
+        """Lazily yield formatted rows up to the configured row cap."""
         with open(path, 'r', encoding=enc, errors='replace', newline='') as f:
             reader = csv.reader(f, delimiter=delim)
             for idx, row in enumerate(reader):
@@ -101,13 +128,19 @@ def _iter_csv_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
 
 # --------------------------------------------------------------------------- XLSX
 def _extract_xlsx_images(path: str, limits: Limits) -> dict[str, dict[tuple[int, int], Image.Image]]:
-    """Safely extract embedded worksheet images anchored to (row, col) using defusedxml."""
+    """Safely extract embedded worksheet images anchored to (row, col) using defusedxml.
+
+    Exists because openpyxl's read_only mode does not expose drawing anchors/images,
+    yet product catalogs often embed product thumbnails directly in spreadsheet cells.
+    """
     out: dict[str, dict[tuple[int, int], Image.Image]] = {}
+    # Skip image extraction on very large workbooks (>25 MB) to bound memory/time
     if os.path.getsize(path) > 25 * 1024 * 1024:
         return out
     try:
         with zipfile.ZipFile(path, 'r') as zf:
             names = set(zf.namelist())
+            # Fast-exit if the archive contains no media folder or workbook XML metadata
             if not any(n.startswith('xl/media/') for n in names):
                 return out
             if 'xl/workbook.xml' not in names or 'xl/_rels/workbook.xml.rels' not in names:
@@ -134,6 +167,7 @@ def _extract_xlsx_images(path: str, limits: Limits) -> dict[str, dict[tuple[int,
                 srels = ET.fromstring(zf.read(srels_path))
                 for rel in srels:
                     if rel.attrib.get('Type', '').endswith('/drawing'):
+                        # Resolve the drawing XML path relative to the worksheet XML
                         d_target = os.path.normpath(
                             os.path.join(os.path.dirname(target), rel.attrib['Target'])
                         ).replace('\\', '/')
@@ -156,6 +190,7 @@ def _extract_xlsx_images(path: str, limits: Limits) -> dict[str, dict[tuple[int,
                             'r': 'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
                         }
                         sheet_imgs: dict[tuple[int, int], Image.Image] = {}
+                        # Inspect both two-cell and one-cell drawing anchors to locate (row, col)
                         for anchor in d_root.findall('.//xdr:twoCellAnchor', xdr_ns) + d_root.findall('.//xdr:oneCellAnchor', xdr_ns):
                             frm = anchor.find('xdr:from', xdr_ns)
                             blip = anchor.find('.//a:blip', xdr_ns)
@@ -170,6 +205,7 @@ def _extract_xlsx_images(path: str, limits: Limits) -> dict[str, dict[tuple[int,
                             try:
                                 r_idx, c_idx = int(row_el.text), int(col_el.text)
                                 raw = zf.read(media_path)
+                                # Decode under max_image_pixels protection and shrink to thumbnail size
                                 old_max = Image.MAX_IMAGE_PIXELS
                                 Image.MAX_IMAGE_PIXELS = limits.max_image_pixels
                                 try:
@@ -185,11 +221,17 @@ def _extract_xlsx_images(path: str, limits: Limits) -> dict[str, dict[tuple[int,
                         if sheet_imgs:
                             out[sname] = sheet_imgs
     except Exception:
+        # Treat malformed drawing metadata as best-effort and still ingest tabular cells
         return {}
     return out
 
 
 def _iter_xlsx_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
+    """Validate and stream all worksheets from an XLSX workbook as SheetData objects.
+
+    Exists to enforce OOXML ZIP safety, attach extracted cell images, and stream rows
+    in read-only mode to keep memory bounded.
+    """
     check_ooxml_zip(path, limits)
     imgs_by_sheet = _extract_xlsx_images(path, limits)
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -198,6 +240,7 @@ def _iter_xlsx_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
             ws = wb[sname]
 
             def _rows(sheet=ws):
+                """Yield formatted rows for this worksheet up to limits.table_max_rows."""
                 for idx, row in enumerate(sheet.iter_rows(values_only=True)):
                     if idx >= limits.table_max_rows:
                         break
@@ -210,6 +253,10 @@ def _iter_xlsx_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
 
 # --------------------------------------------------------------------------- XLS
 def _iter_xls_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
+    """Stream all worksheets from a legacy binary XLS workbook via xlrd.
+
+    Exists to support older .xls files while converting xlrd date/bool/error types cleanly.
+    """
     try:
         wb = xlrd.open_workbook(path, on_demand=True)
     except Exception as e:
@@ -219,12 +266,14 @@ def _iter_xls_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
             ws = wb.sheet_by_index(s_idx)
 
             def _rows(sheet=ws, datemode=wb.datemode):
+                """Yield formatted rows for this XLS sheet up to limits.table_max_rows."""
                 for r in range(min(sheet.nrows, limits.table_max_rows)):
                     row_vals = []
                     for c in range(sheet.ncols):
                         cell = sheet.cell(r, c)
                         if cell.ctype == xlrd.XL_CELL_DATE:
                             try:
+                                # Convert Excel serial date numbers into ISO YYYY-MM-DD strings
                                 dt = xlrd.xldate_as_datetime(cell.value, datemode)
                                 row_vals.append(dt.strftime('%Y-%m-%d'))
                             except Exception:
@@ -238,6 +287,7 @@ def _iter_xls_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
                     yield row_vals
 
             yield SheetData(name=ws.name, rows=_rows(), images_by_cell={})
+            # Unload each sheet after yielding to free xlrd's on-demand memory buffers
             wb.unload_sheet(s_idx)
     finally:
         wb.release_resources()
@@ -245,6 +295,10 @@ def _iter_xls_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
 
 # --------------------------------------------------------------------------- Shared renderer
 def _col_letter(idx: int) -> str:
+    """Convert a 0-based column index into Excel-style column letters (0 -> A, 26 -> AA).
+
+    Exists so page headers and source_ref labels use familiar spreadsheet column ranges.
+    """
     s = ''
     n = idx + 1
     while n > 0:
@@ -254,9 +308,15 @@ def _col_letter(idx: int) -> str:
 
 
 def _col_chunks(total_cols: int, per_page: int) -> list[list[int]]:
+    """Split wide tables into column-index pages, repeating column 0 on continuation pages.
+
+    Exists so wide spreadsheets remain legible when rendered and retain the row key/SKU
+    column (col 0) on every horizontal page.
+    """
     if total_cols <= per_page:
         return [list(range(total_cols))]
     chunks = [list(range(per_page))]
+    # Reserve one slot for column 0 on subsequent horizontal chunks
     step = max(1, per_page - 1)
     for start in range(per_page, total_cols, step):
         chunks.append([0] + list(range(start, min(total_cols, start + step))))
@@ -272,6 +332,11 @@ def _render_table_page(
     images_by_cell: dict[tuple[int, int], Image.Image],
     subtitle_banner: str = '',
 ) -> tuple[Image.Image, str]:
+    """Render one paginated slice of a sheet into a grid PNG and structured text summary.
+
+    Exists to produce a visually clear table image for vision models alongside clean
+    `Header: Value` text lines for text-based extraction.
+    """
     from PIL import ImageDraw
 
     W = 2000
@@ -392,6 +457,11 @@ def ingest_table(
     limits: Limits = DEFAULT_LIMITS,
     max_pages_budget: int | None = None,
 ) -> tuple[list[Page], list[str]]:
+    """Ingest a CSV, XLSX, or XLS file into paginated table Page objects.
+
+    Exists to dispatch to the format-specific sheet iterator, detect optional title
+    banners, chunk wide/long sheets within page budgets, and write PNG + text artifacts.
+    """
     if source_type == 'csv':
         sheets = _iter_csv_sheets(path, limits)
     elif source_type == 'xlsx':
@@ -420,6 +490,7 @@ def ingest_table(
             notes.append(f'{source_name} ({sheet.name}): empty sheet skipped.')
             continue
 
+        # Detect a single-cell title row above a multi-column header row and promote it to a banner
         subtitle_banner = ''
         if (
             len(indexed_rows) >= 2
@@ -433,6 +504,7 @@ def ingest_table(
             header_row = indexed_rows[0][1]
             data_rows = indexed_rows[1:]
 
+        # Keep single-row sheets renderable by treating the lone row as data as well
         if not data_rows:
             data_rows = [indexed_rows[0]]
 
@@ -443,6 +515,7 @@ def ingest_table(
         )
         max_cols = max(1, max_cols)
         chunks = _col_chunks(max_cols, limits.table_cols_per_page)
+        # Use fewer rows per page when images are present so tall thumbnail rows fit cleanly
         rows_per_page = 14 if sheet.images_by_cell else limits.table_rows_per_page
 
         for col_indices in chunks:

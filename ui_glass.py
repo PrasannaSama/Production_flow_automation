@@ -1,7 +1,10 @@
 """ui_glass.py - Reusable UI helpers for Prodexa (Streamlit + CSS)."""
+# Escape untrusted text before injecting into HTML snippets.
 import html
+# Streamlit rendering primitives for injecting styles and HTML blocks.
 import streamlit as st
 
+# Global dashboard CSS: forest-green sidebar, off-white canvas, form overrides, and card styling.
 LIQUID_GLASS_CSS = """
 <style>
 /* Forest-Green Sidebar + Crisp Off-White Dashboard Canvas */
@@ -500,9 +503,12 @@ ul[role="listbox"] li:hover,
 
 
 def inject_glass_css() -> None:
+    """Inject the main dashboard theme CSS so the workspace uses the custom glass/forest layout."""
+    # Render the raw <style> block into the Streamlit page; unsafe_allow_html is required for <style> tags.
     st.markdown(LIQUID_GLASS_CSS, unsafe_allow_html=True)
 
 
+# Login screen CSS: white backdrop, centered teal card, crisp white labels, and high-contrast inputs.
 LOGIN_CSS = """
 <style>
 /* Full white backdrop + centered blue login box (laptop & mobile) */
@@ -668,10 +674,14 @@ header[data-testid="stHeader"] {
 
 
 def inject_login_css() -> None:
+    """Inject the login-page CSS so the sign-in screen renders with a centered teal card."""
+    # Render the login <style> block into the Streamlit page before drawing the login form.
     st.markdown(LOGIN_CSS, unsafe_allow_html=True)
 
 
 def render_login_hero() -> None:
+    """Render the branded hero banner for the login view to introduce Prodexa's capabilities."""
+    # Emit the static hero markup with feature pills; no user input is interpolated here.
     st.markdown(
         """
         <div class="pf-hero" style="text-align:center;">
@@ -691,8 +701,12 @@ def render_login_hero() -> None:
 
 
 def render_hero(seller_email: str) -> None:
+    """Render the top dashboard banner greeting the signed-in seller by their email username."""
+    # Derive a friendly display name from the local part of the email, falling back to 'Seller'.
     raw_name = (seller_email or '').split('@')[0].strip() or seller_email or 'Seller'
+    # Escape the derived name to prevent HTML injection in the banner markup.
     safe_name = html.escape(raw_name)
+    # Render the emerald hero banner with the escaped seller greeting.
     st.markdown(
         f"""
         <div class="pf-hero">
@@ -706,6 +720,8 @@ def render_hero(seller_email: str) -> None:
 
 
 def render_stat_cards(stats: list[tuple[str, str]]) -> None:
+    """Render a 2x2 grid of tinted KPI stat cards to summarize current session progress."""
+    # Build each card HTML snippet, cycling through the 4 palette classes (pf-stat-0..3) and escaping text.
     cards = [
         f'<div class="pf-stat-card pf-stat-{idx % 4}">'
         f'<div class="pf-stat-label">{html.escape(label)}</div>'
@@ -713,11 +729,15 @@ def render_stat_cards(stats: list[tuple[str, str]]) -> None:
         f'</div>'
         for idx, (label, value) in enumerate(stats)
     ]
+    # Wrap all cards in the CSS grid container so they align in a 2-column layout.
     st.markdown(f'<div class="pf-stat-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
 
 
 def render_section_header(title: str, subtitle: str = '') -> None:
+    """Render a standardized section header with an optional right-aligned subtitle."""
+    # Only emit the subtitle span when non-empty so spacing stays clean when omitted.
     sub_html = f'<span class="pf-section-sub">{html.escape(subtitle)}</span>' if subtitle else ''
+    # Render the flex header row with escaped title and optional subtitle.
     st.markdown(
         f'<div class="pf-section-head">'
         f'<div class="pf-section-title">{html.escape(title)}</div>'
@@ -728,14 +748,23 @@ def render_section_header(title: str, subtitle: str = '') -> None:
 
 
 def render_stepper(steps: list[tuple[str, str]]) -> None:
-    """steps: [(label, state)] where state is 'done' | 'active' | 'pending'."""
+    """Render the sidebar workflow stepper so the seller sees which pipeline stages are done or active.
+
+    steps: [(label, state)] where state is 'done' | 'active' | 'pending'.
+    """
+    # Accumulate HTML divs for each numbered step in order.
     items = []
     for idx, (label, state) in enumerate(steps, 1):
+        # Choose the CSS modifier class matching the step's state.
         cls = 'pf-step pf-step-done' if state == 'done' else ('pf-step pf-step-active' if state == 'active' else 'pf-step')
+        # Pick a visual status glyph matching the step's state.
         icon = '✓' if state == 'done' else ('●' if state == 'active' else '○')
+        # Append the escaped step row.
         items.append(f'<div class="{cls}">{icon} {idx}. {html.escape(label)}</div>')
+    # Determine overall completion badge text from whether every step is marked done.
     all_done = all(s == 'done' for _, s in steps)
     pill = 'Completed' if all_done else 'Ready to run'
+    # Render the sidebar stepper container with header status pill and step list.
     st.markdown(
         f'<div class="pf-stepper-wrap">'
         f'<div class="pf-stepper-head"><span class="pf-stepper-title">Automation Control</span>'
