@@ -131,3 +131,19 @@ def test_existing_image_generation_uses_active_image(tmp_path):
     products = make_images.add_extra_images([product], base, rooms_dir=str(tmp_path / 'missing'), info=False, room=False)
     assert products[0]['active_image'] == 'images/edited/' + os.path.basename(edited)
     assert imt.active_image_path(base, products[0]) == edited
+
+
+def test_add_extra_images_does_not_nest_info_image_on_repeat(tmp_path):
+    import make_images
+    p = {
+        'sku': 'PLANKS-JRG30-1',
+        'title': 'PLANKS Moulding07 JRG30-1',
+        'specs': {'Model': 'JRG30-1'},
+        'images': [],
+        'active_image': None,
+        'include': True,
+    }
+    make_images.add_extra_images([p], str(tmp_path), info=True, room=False)
+    make_images.add_extra_images([p], str(tmp_path), info=True, room=False)
+    assert p['images'] == ['images/PLANKS-JRG30-1_info.png']
+    assert not (tmp_path / 'images' / 'PLANKS-JRG30-1_info_info.png').exists()

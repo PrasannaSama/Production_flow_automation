@@ -221,8 +221,48 @@ def _description(brand, product_name, p, specs):
     return ' '.join(parts)
 
 
+def _extract_and_save_picture(code, ai_box, doc, pdf_page, raster, native_is_full_image, img_dir, items_count=1):
+    """Extract a product picture from the page (with local contour/whole-page fallback) and save white-square PNGs."""
+    pic = None
+    extraction_method = 'none'
+    if raster is not None:
+        W, H = raster.size
+        bp = _box_px(ai_box, W, H)
+        if doc is not None and pdf_page is not None:
+            pic, extraction_method = _extract_picture(doc, pdf_page, raster, bp)
+        elif bp:
+            pic = _valid_picture(raster.crop(bp))
+            extraction_method = 'ai_bounding_box' if pic is not None else 'none'
+        elif native_is_full_image and items_count == 1:
+            pic = _valid_picture(raster)
+            extraction_method = 'whole_page' if pic is not None else 'none'
+        if pic is None:
+            contour_box = imt.generic_contour_crop(raster)
+            if contour_box:
+                pic = _valid_picture(raster.crop(contour_box))
+                extraction_method = 'generic_opencv_contour' if pic is not None else 'none'
+            if pic is None:
+                pic = _valid_picture(raster)
+                extraction_method = 'whole_page' if pic is not None else 'none'
+
+    stem = re.sub(r'[^A-Za-z0-9]+', '-', code).strip('-')
+    images = []
+    compatibility_rel = f'images/{stem}.png'
+    original_rel = f'images/originals/{stem}.png'
+    if pic is not None and img_dir:
+        os.makedirs(img_dir, exist_ok=True)
+        compatibility_abs = os.path.join(img_dir, f'{stem}.png')
+        _white_square(pic).save(compatibility_abs)
+        original_abs = os.path.join(img_dir, 'originals', f'{stem}.png')
+        os.makedirs(os.path.dirname(original_abs), exist_ok=True)
+        _white_square(pic).save(original_abs)
+        images = [compatibility_rel]
+    return images, (original_rel if images else ''), (compatibility_rel if images else ''), extraction_method
+
+
 def _local_fallback_products(pn, text, text_src, brand, product_name, sku_prefix, stock, unit, default_price,
-                             seen, notes, source_file=None, source_ref=None):
+                             seen, notes, source_file=None, source_ref=None,
+                             img_dir=None, raster=None, doc=None, pdf_page=None, native_is_full_image=False):
     """Extract only verifiable product codes from local text/OCR when AI fails; never invent prices."""
     if not text:
         return []
@@ -233,13 +273,21 @@ def _local_fallback_products(pn, text, text_src, brand, product_name, sku_prefix
             continue
         seen.add(_norm(code))
         stem = re.sub(r'[^A-Za-z0-9]+', '-', code).strip('-')
+        images, original_rel, active_rel, extraction_method = _extract_and_save_picture(
+            code, None, doc, pdf_page, raster, native_is_full_image, img_dir, items_count=len(codes),
+        )
+        if not images:
+            notes.append(f'Page {pn} {code}: product picture not located - add an image by hand')
         specs = {'Model': code}
         prod = {
             'category': '', 'brand': brand, 'sku': f'{sku_prefix}-{stem.upper()}',
             'title': _title(brand, product_name, {'code': code}),
             'price': default_price,
             'price_source': '',
-            'unit': unit, 'stock': stock, 'specs': specs, 'images': [],
+            'unit': unit, 'stock': stock, 'specs': specs, 'images': images,
+            'original_image': original_rel,
+            'active_image': active_rel,
+            'image_extraction_method': extraction_method,
             'features': [],
             'description': _description(brand, product_name, {'code': code}, specs),
             'source_page': pn, 'confidence': 'check',
@@ -318,6 +366,8 @@ def _read_one_page(
                 return _local_fallback_products(
                     pn, text, text_src, brand, product_name, sku_prefix, stock, unit, default_price,
                     seen, notes, source_file=source_file, source_ref=source_ref,
+                    img_dir=img_dir, raster=raster, doc=doc, pdf_page=pdf_page,
+                    native_is_full_image=native_is_full_image,
                 )
             return []
         to_save = dict(data)
@@ -360,38 +410,12 @@ def _read_one_page(
             price = None
 
         # --- picture
-        W, H = raster.size
-        bp = _box_px(it.get('box_2d'), W, H)
-        pic = None
-        extraction_method = 'none'
-        if doc is not None and pdf_page is not None:
-            pic, extraction_method = _extract_picture(doc, pdf_page, raster, bp)
-        elif bp:
-            pic = _valid_picture(raster.crop(bp))
-            extraction_method = 'ai_bounding_box' if pic is not None else 'none'
-        elif native_is_full_image and len(items) == 1:
-            pic = _valid_picture(raster)
-            extraction_method = 'whole_page' if pic is not None else 'none'
-        if pic is None:
-            contour_box = imt.generic_contour_crop(raster)
-            if contour_box:
-                pic = _valid_picture(raster.crop(contour_box))
-                extraction_method = 'generic_opencv_contour' if pic is not None else 'none'
-            if pic is None:
-                pic = _valid_picture(raster)
-                extraction_method = 'whole_page' if pic is not None else 'none'
         stem = re.sub(r'[^A-Za-z0-9]+', '-', code).strip('-')
-        images = []
-        compatibility_rel = f'images/{stem}.png'
-        original_rel = f'images/originals/{stem}.png'
-        if pic is not None:
-            compatibility_abs = os.path.join(img_dir, f'{stem}.png')
-            _white_square(pic).save(compatibility_abs)
-            original_abs = os.path.join(img_dir, 'originals', f'{stem}.png')
-            os.makedirs(os.path.dirname(original_abs), exist_ok=True)
-            _white_square(pic).save(original_abs)
-            images = [compatibility_rel]
-        else:
+        images, original_rel, compatibility_rel, extraction_method = _extract_and_save_picture(
+            code, it.get('box_2d'), doc, pdf_page, raster, native_is_full_image, img_dir,
+            items_count=len(items),
+        )
+        if not images:
             notes.append(f'Page {pn} {code}: product picture not located - add an image by hand')
 
         specs = {'Model': code}
@@ -404,8 +428,8 @@ def _read_one_page(
             'title': _title(brand, product_name, it), 'price': price if price is not None else default_price,
             'price_source': 'catalogue' if price is not None else '',
             'unit': unit, 'stock': stock, 'specs': specs, 'images': images,
-            'original_image': original_rel if pic is not None else '',
-            'active_image': compatibility_rel if pic is not None else '',
+            'original_image': original_rel,
+            'active_image': compatibility_rel,
             'image_extraction_method': extraction_method,
             'detected_code': detected_code, 'normalized_code': code_norm,
             'features': [str(f).strip() for f in (it.get('features') or []) if str(f).strip()],

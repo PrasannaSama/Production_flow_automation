@@ -77,7 +77,7 @@ def count_upload_statuses(results):
     return {
         'created': sum(status == 'CREATED' or status.startswith('CREATED |') for status in statuses),
         'errors': sum(status.startswith('ERROR') for status in statuses),
-        'form_stayed_open': sum(status == 'CHECK_FORM_STAYED_OPEN' for status in statuses),
+        'form_stayed_open': sum(status.startswith('CHECK_FORM_STAYED_OPEN') for status in statuses),
         'dry_runs': sum(status == 'DRY_RUN_OK' for status in statuses),
         'skipped': sum(status.startswith('SKIPPED_') for status in statuses),
         'log_write_failures': sum('RESULTS_LOG_WRITE_FAILED:' in status for status in statuses),
@@ -171,15 +171,26 @@ def _restart_browser_context(pw, browser, headless, auth_file, email, password):
     return _start_browser_context(pw, headless, auth_file, email, password)
 
 
-def _wait_for_product_creation(page, error_screenshot):
+def _wait_for_product_creation(page, error_screenshot, timeout=15000):
     try:
         page.wait_for_url(
             lambda url: '/products/add' not in str(url),
-            timeout=15000,
+            timeout=timeout,
             wait_until='domcontentloaded',
         )
     except PlaywrightTimeoutError:
+        try:
+            page.evaluate('window.scrollTo(0, 0)')
+        except Exception:
+            pass
         page.screenshot(path=error_screenshot, full_page=True)
+        try:
+            msgs = page.locator('[role="alert"], .text-red-500, .text-destructive').all_inner_texts()
+            clean = [re.sub(r'\s+', ' ', m).strip() for m in msgs if m and m.strip()]
+            if clean:
+                return 'CHECK_FORM_STAYED_OPEN: ' + '; '.join(clean)[:140]
+        except Exception:
+            pass
         return 'CHECK_FORM_STAYED_OPEN'
     return 'CREATED'
 
@@ -251,9 +262,19 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
         abs_img = os.path.abspath(os.path.join(base_dir, img))
         if os.path.isfile(abs_img):
             image_paths.append(abs_img)
-    for img in image_paths:
-        page.locator('#marketplace-product-file-upload').set_input_files(img)
-        page.wait_for_timeout(1500)
+    if not image_paths:
+        if not dry_run:
+            raise ValueError(f'No valid local images found for {p.get("sku", "UNKNOWN")}.')
+    else:
+        file_input = page.locator('#marketplace-product-file-upload')
+        file_input.wait_for(state='attached', timeout=15000)
+        for img in image_paths:
+            file_input.set_input_files(img)
+            try:
+                page.wait_for_load_state('networkidle', timeout=15000)
+            except Exception:
+                pass
+            page.wait_for_timeout(1000)
 
     page.get_by_role('textbox', name='Enter structural specs,').fill(p.get('description') or '')
 
@@ -304,10 +325,20 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                                 pw, browser, headless, auth_file, email, password,
                             )
                             page = ctx.new_page()
-                        status = _fill_product(
-                            page, p, out_dir, default_price, dry_run, shots_dir,
-                            confirm_prices=confirm_prices,
-                        )
+                        try:
+                            status = _fill_product(
+                                page, p, out_dir, default_price, dry_run, shots_dir,
+                                confirm_prices=confirm_prices,
+                            )
+                        except RuntimeError as e:
+                            if 'redirected to /login' in str(e) and email and password:
+                                _login(page, ctx, email, password, auth_file)
+                                status = _fill_product(
+                                    page, p, out_dir, default_price, dry_run, shots_dir,
+                                    confirm_prices=confirm_prices,
+                                )
+                            else:
+                                raise
                 except Exception as e:
                     status = 'ERROR ' + re.sub(r'\s+', ' ', str(e)).split('Call log')[0][:160]
                 try:

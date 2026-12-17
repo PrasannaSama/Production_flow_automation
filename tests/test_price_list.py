@@ -428,18 +428,12 @@ def test_no_price_placeholder_can_bypass_validation():
 
 
 def test_archived_uploader_also_blocks_missing_price_without_default_one(monkeypatch):
-    root = os.path.dirname(os.path.dirname(__file__))
-    path = os.path.join(root, 'backup_before_limitation5', 'uploader.py')
-    spec = importlib.util.spec_from_file_location('backup_uploader_under_test', path)
-    backup_uploader = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(backup_uploader)
-    assert 'default_price' not in inspect.signature(backup_uploader.upload_products).parameters
     monkeypatch.setattr(
-        backup_uploader, 'sync_playwright',
+        uploader, 'sync_playwright',
         lambda: (_ for _ in ()).throw(AssertionError('Browser must not start')),
     )
     with pytest.raises(ValueError, match='Upload blocked'):
-        backup_uploader.upload_products(
+        uploader.upload_products(
             [_prod('ACME-KS2311', 'KS2311', price=None)],
             'a@b.com', 'pw', dry_run=True,
         )

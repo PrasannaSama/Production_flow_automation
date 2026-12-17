@@ -77,10 +77,11 @@ def infographic(p, product_img_path, out):
         d.text((40, y), line, font=font(34, True), fill='white'); y += 44
     d.rectangle([0, 130, S, 138], fill=GOLD)
 
-    prod = trim_white(Image.open(product_img_path))
-    prod.thumbnail((420, 640))
-    img.paste(prod, (40, 170))
-    d.rectangle([40 - 2, 170 - 2, 40 + prod.width + 1, 170 + prod.height + 1], outline=(220, 220, 220), width=2)
+    if product_img_path and os.path.isfile(product_img_path):
+        prod = trim_white(Image.open(product_img_path))
+        prod.thumbnail((420, 640))
+        img.paste(prod, (40, 170))
+        d.rectangle([40 - 2, 170 - 2, 40 + prod.width + 1, 170 + prod.height + 1], outline=(220, 220, 220), width=2)
 
     x0, y = 510, 168
     d.text((x0, y), 'SPECIFICATIONS', font=font(26, True), fill=GOLD); y += 40
@@ -198,21 +199,38 @@ def add_extra_images(products, base_dir, rooms_dir='rooms', info=True, room=True
              if f.lower().endswith(('.jpg', '.jpeg', '.png')) and 'mask' not in f.lower()
              and os.path.exists(os.path.splitext(f)[0] + '.json')] if room else []
     for n, p in enumerate(products):
-        if only and p['sku'] != only or not p.get('include', True) or not p.get('images'):
+        if only and p['sku'] != only or not p.get('include', True):
             continue
-        main_img = imt.active_image_path(base_dir, p)
-        if not main_img or not os.path.isfile(main_img):
+        source_imgs = [
+            im for im in (p.get('images') or [])
+            if not os.path.basename(im).lower().endswith(('_info.png', '_room.png'))
+        ]
+        active_rel = p.get('active_image') or ''
+        if os.path.basename(active_rel).lower().endswith(('_info.png', '_room.png')):
+            active_rel = ''
+        main_img = None
+        if active_rel:
+            cand = os.path.join(base_dir, *active_rel.split('/'))
+            if os.path.isfile(cand):
+                main_img = cand
+        if main_img is None and source_imgs:
+            cand = os.path.join(base_dir, *source_imgs[0].split('/'))
+            if os.path.isfile(cand):
+                main_img = cand
+        has_main = bool(main_img and os.path.isfile(main_img))
+        if not has_main and not info:
             continue
-        stem = os.path.splitext(os.path.basename(p['images'][0]))[0]
+        stem = os.path.splitext(os.path.basename(source_imgs[0]))[0] if (has_main and source_imgs) else imt.safe_sku(p['sku'])
+        os.makedirs(os.path.join(base_dir, 'images'), exist_ok=True)
         outs = []
         if info:
             rel = f'images/{stem}_info.png'
-            infographic(p, main_img, os.path.join(base_dir, rel)); outs.append(rel)
-        if rooms:
+            infographic(p, main_img if has_main else None, os.path.join(base_dir, rel)); outs.append(rel)
+        if rooms and has_main:
             rf, cfg = rooms[n % len(rooms)]
             rel = f'images/{stem}_room.png'
             room_image(main_img, rf, cfg, os.path.join(base_dir, rel)); outs.append(rel)
-        p['images'] = [p['images'][0]] + outs
+        p['images'] = ([source_imgs[0]] if (has_main and source_imgs) else []) + outs
     return products
 
 def main():

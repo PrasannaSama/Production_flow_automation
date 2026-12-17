@@ -267,3 +267,10 @@ def test_recorded_price_source_allows_real_upload_without_manual_override():
         'price_source': 'catalogue', 'include': True,
     }
     assert uploader.validate_product_price(product, require_price_source=True) == (0.42, None)
+
+
+def test_upload_status_counts_include_form_stayed_open_details():
+    counts = uploader.count_upload_statuses([
+        {'status': 'CHECK_FORM_STAYED_OPEN: SKU already exists'},
+    ])
+    assert counts['form_stayed_open'] == 1

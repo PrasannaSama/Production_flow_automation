@@ -104,6 +104,8 @@ def test_local_fallback_when_ai_retries_exhausted(tmp_path):
     assert [p['specs']['Model'] for p in prods] == ['GL-3007', 'GL-3008']
     assert all(p['extraction_source'].startswith('local_fallback') for p in prods)
     assert all(p['price'] is None for p in prods)
+    assert all(p.get('images') and os.path.isfile(os.path.join(job.out_dir, p['images'][0])) for p in prods)
+    assert all(p.get('active_image') and os.path.isfile(os.path.join(job.out_dir, p['active_image'])) for p in prods)
     assert any('local' in n.lower() for n in notes)
 
 

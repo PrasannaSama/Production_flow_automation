@@ -648,10 +648,11 @@ if ss.products:
                 cols[i % 6].image(ip, caption=p['sku'])
 
         st.subheader('Product Image Editor')
-        choices = [f"{p['sku']} · {p['title']}" for p in ss.products if p.get('images')]
+        editable_prods = [p for p in ss.products if p.get('images')]
+        choices = [f"{p['sku']} · {p['title']}" for p in editable_prods]
         if choices:
             selected = st.selectbox('Select product', choices, key='image_editor_product')
-            p = ss.products[choices.index(selected)]
+            p = editable_prods[choices.index(selected)]
             imt.ensure_original(ss.out_dir, p)
             original = imt.original_image_path(ss.out_dir, p)
             if not original or not os.path.isfile(original):
@@ -736,12 +737,17 @@ if ss.products:
         mi.add_extra_images(ss.products, ss.out_dir, rooms_dir=ROOMS, info=want_info, room=want_room)
         json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
         st.success('Done.')
-    shown = [p for p in ss.products if len(p['images']) > 1]
+    shown = [p for p in ss.products if p.get('images')]
     if shown:
-        p = shown[0]
-        cols = st.columns(len(p['images']))
-        for c, im in zip(cols, p['images']):
-            c.image(os.path.join(ss.out_dir, im), caption=im)
+        st.subheader('Processed Images Preview (Removed Background & With Description)')
+        for p in shown:
+            st.markdown(f"**{p['sku']}** · {p.get('title', '')}")
+            imgs = [im for im in (p.get('images') or []) if os.path.isfile(os.path.join(ss.out_dir, im))]
+            if imgs:
+                cols = st.columns(len(imgs))
+                for idx, (c, im) in enumerate(zip(cols, imgs)):
+                    label = 'Removed Background / Product' if idx == 0 else ('With Description' if '_info' in im else f'Image {idx + 1}')
+                    c.image(os.path.join(ss.out_dir, im), caption=f"{p['sku']} · {label}", use_container_width=True)
 
     # -------------------------------------------------------------- step 4: upload
     st.header('Step 4 · Upload to the seller portal')
