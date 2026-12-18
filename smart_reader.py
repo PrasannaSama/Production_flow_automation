@@ -406,7 +406,8 @@ def _read_one_page(
                     f'{provider} authentication/access failed ({status}) on page {pn}. '
                     'Check the API key and model access. Reading stopped to avoid repeating the failed request.'
                 ) from e
-            notes.append(f'Page {pn}: AI could not read this page ({error_text[:120]}) - run again to retry it')
+            friendly_error = ai.friendly_error_message(e)
+            notes.append(f'Page {pn}: AI could not read this page ({friendly_error}) - run again to retry it')
             # When enabled, fall back to local text/OCR code extraction so the page isn't lost.
             if fallback_local:
                 return _local_fallback_products(

@@ -55,6 +55,25 @@ def test_permanent_api_error_does_not_retry(tmp_path):
     assert attempts['n'] == 1
 
 
+def test_gemini_quota_error_is_reported_as_actionable_note(tmp_path):
+    pdf = fixtures.make_catalog_pdf(str(tmp_path / 'cat.pdf'))
+    job = ingest.build_job([ingest.FileInput(name='cat.pdf', path=pdf)], str(tmp_path / 'work'))
+
+    def quota_exceeded(img, prompt):
+        raise RuntimeError('Gemini error 429: You exceeded your current quota')
+
+    prods, notes = smart_reader.read_pages(
+        job, provider='openai', brand='Acme', pages=[1],
+        ask=quota_exceeded, max_attempts=2, max_concurrency=1,
+        fallback_local=False, sleep_fn=lambda _: None,
+    )
+
+    assert prods == []
+    assert len(notes) == 1
+    assert 'quota exceeded' in notes[0].lower()
+    assert 'billing' in notes[0].lower()
+
+
 def test_partial_results_preserved_and_failed_page_retried_without_duplicates(tmp_path):
     pdf = fixtures.make_catalog_pdf(str(tmp_path / 'cat.pdf'))
     job = ingest.build_job([ingest.FileInput(name='cat.pdf', path=pdf)], str(tmp_path / 'work'))

@@ -158,6 +158,23 @@ def test_failed_results_have_no_created_success_count():
     assert counts['form_stayed_open'] == 1
 
 
+def test_upload_completion_requires_all_products_to_finish_live():
+    assert uploader.upload_completed(
+        [{'status': 'CREATED'}, {'status': 'SKIPPED_ALREADY_CREATED'}],
+        expected_count=2, live=True,
+    )
+    assert not uploader.upload_completed(
+        [{'status': 'DRY_RUN_OK'}], expected_count=1, live=False,
+    )
+    assert not uploader.upload_completed(
+        [{'status': 'CREATED'}, {'status': 'ERROR portal did not load'}],
+        expected_count=2, live=True,
+    )
+    assert not uploader.upload_completed(
+        [{'status': 'CREATED'}], expected_count=2, live=True,
+    )
+
+
 def test_creation_status_remains_created_when_results_log_fails(tmp_path, monkeypatch):
     runtime = FakePlaywright()
     _fake_runtime(monkeypatch, runtime)

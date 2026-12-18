@@ -116,6 +116,19 @@ def test_original_preservation_restore_and_sku_association(tmp_path):
     assert product['images'][0] == product['original_image']
 
 
+def test_corrupt_source_image_is_not_loaded(tmp_path):
+    base = str(tmp_path)
+    os.makedirs(os.path.join(base, 'images'), exist_ok=True)
+    corrupt = os.path.join(base, 'images', 'BAD.png')
+    with open(corrupt, 'wb') as handle:
+        handle.write(b'')
+
+    product = {'sku': 'BAD', 'title': 'Bad Image', 'images': ['images/BAD.png']}
+    assert imt.valid_image_path(corrupt) is False
+    assert imt.ensure_original(base, product) is None
+    assert imt.active_image_path(base, product) is None
+
+
 def test_existing_image_generation_uses_active_image(tmp_path):
     base = str(tmp_path)
     os.makedirs(os.path.join(base, 'images'), exist_ok=True)
