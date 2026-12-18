@@ -36,16 +36,17 @@ if sess is None or seller_auth.is_session_expired(sess):
                 '<h1 class="pf-login-title">Login</h1>',
                 unsafe_allow_html=True,
             )
-            login_email = st.text_input('HinchMart Seller Email', placeholder='Enter email', key='login_email')
             show_pw = ss.get('login_show_pw', False)
-            login_password = st.text_input(
-                'Password',
-                type='default' if show_pw else 'password',
-                placeholder='Enter password',
-                key='login_password',
-            )
+            with st.form('login_form', border=False):
+                login_email = st.text_input('HinchMart Seller Email', placeholder='Enter email', key='login_email')
+                login_password = st.text_input(
+                    'Password',
+                    type='default' if show_pw else 'password',
+                    placeholder='Enter password',
+                    key='login_password',
+                )
+                submitted = st.form_submit_button('SIGN IN', type='primary', width='stretch')
             st.checkbox('Show Password', key='login_show_pw')
-            submitted = st.button('SIGN IN', type='primary', width='stretch')
             st.markdown(
                 '<div class="pf-login-foot">'
                 'Sign in with your existing HinchMart seller email and password for an encrypted session.'
@@ -85,6 +86,47 @@ def _save_products(out_dir: str, products: list) -> None:
     """Persist products.json safely with an explicit file context."""
     with open(os.path.join(out_dir, 'products.json'), 'w', encoding='utf8') as f:
         json.dump(products, f, indent=2)
+
+
+@st.dialog('Confirm Delete')
+def _confirm_delete_dialog(
+    kind: str,
+    label: str,
+    prod_idx: int | None = None,
+    product_ref: dict | None = None,
+    image_path: str | None = None,
+    job_path: str | None = None,
+) -> None:
+    st.write(f'Are you sure you want to delete **{label}**?')
+    st.caption('This action cannot be undone.')
+    c_cancel, c_confirm = st.columns(2, gap='small')
+    if c_cancel.button('Cancel', key='confirm_del_cancel', width='stretch'):
+        st.rerun()
+    if c_confirm.button('Yes, Delete', type='primary', key='confirm_del_yes', width='stretch'):
+        if kind == 'image':
+            import image_tools as imt
+            target_prod = product_ref if product_ref is not None else (
+                ss.products[prod_idx] if prod_idx is not None and 0 <= prod_idx < len(ss.products) else None
+            )
+            if target_prod is not None and ss.out_dir and imt.delete_product_image(
+                ss.out_dir, target_prod, image_path, all_products=ss.products
+            ):
+                _save_products(ss.out_dir, ss.products)
+        elif kind == 'product':
+            if prod_idx is not None and 0 <= prod_idx < len(ss.products):
+                ss.products.pop(prod_idx)
+                if ss.out_dir:
+                    _save_products(ss.out_dir, ss.products)
+                ss.table_v = ss.get('table_v', 0) + 1
+                ss.pop('review_preview_idx', None)
+        elif kind == 'job' and job_path:
+            import shutil
+            seller_auth.validate_seller_path(WORK, sess.seller_id, job_path)
+            shutil.rmtree(job_path)
+            if ss.get('out_dir') == job_path:
+                for k in ('products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'read_done', 'pl_review', 'pl_report', 'upload_done', 'last_run_stats'):
+                    ss.pop(k, None)
+        st.rerun()
 
 
 def _format_rel_time(ts: float) -> str:
@@ -244,10 +286,6 @@ with st.sidebar:
         ):
             ss.nav_page = page_name
             st.rerun()
-    st.divider()
-    st.caption(f'Seller: {sess.email}')
-    if st.button('Logout', key='sidebar_logout', icon=':material/logout:', type='secondary', width='stretch'):
-        _sign_out(sess)
 
 
 # ------------------------------------------------------------------ top bar: search + notifications + Admin
@@ -705,21 +743,30 @@ elif ss.nav_page == 'Add Products':
                         if active_img and os.path.isfile(active_img) and imt.valid_image_path(active_img):
                             st.image(active_img, width='stretch')
                             if st.button('🗑️ Delete image', key=f'del_featured_img_{sel_idx}', width='stretch'):
-                                if imt.delete_product_image(ss.out_dir, fp, active_img, all_products=ss.products):
-                                    _save_products(ss.out_dir, ss.products)
-                                    st.rerun()
+                                _confirm_delete_dialog(
+                                    'image',
+                                    f"image for {fp.get('sku', 'this product')}",
+                                    prod_idx=sel_idx,
+                                    image_path=active_img,
+                                )
                         else:
                             st.caption('No image attached to this product.')
                     ui_glass.render_product_features_badge(fp.get('features') or [])
 
                 with fp_right:
-                    d_head, d_btn = st.columns([3, 1], vertical_alignment='center')
+                    d_head, d_btn, d_del = st.columns([2.6, 0.9, 1.0], vertical_alignment='center')
                     d_head.markdown('### Product Details')
                     edit_key = f'inline_edit_{sel_idx}'
                     editing = ss.get(edit_key, False)
                     if d_btn.button('Done' if editing else '✏️ Edit', type='primary', key=f'btn_edit_{sel_idx}', width='stretch'):
                         ss[edit_key] = not editing
                         st.rerun()
+                    if d_del.button('🗑️ Delete', key=f'btn_del_prod_{sel_idx}', width='stretch'):
+                        _confirm_delete_dialog(
+                            'product',
+                            f"product {fp.get('sku', '')} ({fp.get('title', '')})".strip(),
+                            prod_idx=sel_idx,
+                        )
 
                     if editing:
                         new_title = st.text_input('Title', value=fp.get('title', ''), key=f'ed_title_{sel_idx}')
@@ -1048,10 +1095,12 @@ elif ss.nav_page == 'Add Products':
                                 st.rerun()
                         if b5.button('🗑️ Delete image', key=f'delete_img_{editor_key}', width='stretch'):
                             target_img = active or original
-                            if imt.delete_product_image(ss.out_dir, p, target_img, all_products=ss.products):
-                                _save_products(ss.out_dir, ss.products)
-                                st.success('Image deleted.')
-                                st.rerun()
+                            _confirm_delete_dialog(
+                                'image',
+                                f"image for {p.get('sku', 'this product')}",
+                                product_ref=p,
+                                image_path=target_img,
+                            )
 
                         all_p_imgs = [im for im in (p.get('images') or []) if os.path.isfile(os.path.join(ss.out_dir, im))]
                         if len(all_p_imgs) > 1:
@@ -1061,9 +1110,12 @@ elif ss.nav_page == 'Add Products':
                                 col_g = g_cols[g_idx % len(g_cols)]
                                 col_g.image(os.path.join(ss.out_dir, im_rel), caption=os.path.basename(im_rel), width='stretch')
                                 if col_g.button('🗑️ Delete', key=f'del_gal_{editor_key}_{g_idx}', width='stretch'):
-                                    if imt.delete_product_image(ss.out_dir, p, im_rel, all_products=ss.products):
-                                        _save_products(ss.out_dir, ss.products)
-                                        st.rerun()
+                                    _confirm_delete_dialog(
+                                        'image',
+                                        os.path.basename(im_rel),
+                                        product_ref=p,
+                                        image_path=im_rel,
+                                    )
 
             f_left, _, f_right = st.columns([1.2, 4, 1.8])
             if f_left.button('← Back', key='step2_back', width='stretch'):
@@ -1111,9 +1163,12 @@ elif ss.nav_page == 'Add Products':
                                     label = 'Product' if idx == 0 else ('With Description' if '_info' in im else f'Image {idx + 1}')
                                     c.image(os.path.join(ss.out_dir, im), caption=f"{p['sku']} · {label}", width='stretch')
                                     if c.button('🗑️ Delete', key=f'del_step3_{p_idx}_{idx}', width='stretch'):
-                                        if imt.delete_product_image(ss.out_dir, p, im, all_products=ss.products):
-                                            _save_products(ss.out_dir, ss.products)
-                                            st.rerun()
+                                        _confirm_delete_dialog(
+                                            'image',
+                                            f"{p.get('sku', '')} ({os.path.basename(im)})",
+                                            product_ref=p,
+                                            image_path=im,
+                                        )
 
             with st.container(border=True, key='upload_portal_card'):
                 st.subheader('Upload to Seller Portal')
@@ -1266,9 +1321,10 @@ elif ss.nav_page == 'Automation Jobs':
     if not filtered_jobs:
         st.info('No automation jobs found yet. Start a new run from Add Products.')
     else:
+        import shutil
         for j in filtered_jobs[:25]:
             with st.container(border=True):
-                jc1, jc2, jc3, jc4 = st.columns([2.2, 1.2, 1.2, 1.1], vertical_alignment='center')
+                jc1, jc2, jc3, jc4, jc5 = st.columns([2.2, 1.1, 1.1, 0.9, 1.0], vertical_alignment='center')
                 jc1.markdown(f"**{j['job_id']}**")
                 jc2.caption(f"{j['products_count']} product(s)")
                 jc3.caption(j['rel_time'])
@@ -1279,6 +1335,12 @@ elif ss.nav_page == 'Automation Jobs':
                     ss.nav_page = 'Add Products'
                     ss.wizard_step = 2
                     st.rerun()
+                if jc5.button('🗑️ Delete', key=f"del_job_{j['job_id']}", width='stretch'):
+                    _confirm_delete_dialog(
+                        'job',
+                        f"automation job {j['job_id']}",
+                        job_path=j['path'],
+                    )
 
 
 # ================================================================== VIEW 4: PRODUCT CATALOG

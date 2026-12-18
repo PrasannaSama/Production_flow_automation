@@ -918,7 +918,11 @@ header[data-testid="stHeader"] {
     color: #FFFFFF !important;
 }
 .st-key-login_box div.stButton > button[kind="primary"],
-[data-testid="stVerticalBlockBorderWrapper"] div.stButton > button[kind="primary"] {
+.st-key-login_box div.stFormSubmitButton > button,
+.st-key-login_box [data-testid="stFormSubmitButton"] > button,
+[data-testid="stVerticalBlockBorderWrapper"] div.stButton > button[kind="primary"],
+[data-testid="stVerticalBlockBorderWrapper"] div.stFormSubmitButton > button,
+[data-testid="stVerticalBlockBorderWrapper"] [data-testid="stFormSubmitButton"] > button {
     background: #FFFFFF !important;
     color: #134E3A !important;
     border: none !important;
@@ -930,12 +934,21 @@ header[data-testid="stHeader"] {
 }
 .st-key-login_box div.stButton > button[kind="primary"] p,
 .st-key-login_box div.stButton > button[kind="primary"] span,
+.st-key-login_box div.stFormSubmitButton > button p,
+.st-key-login_box div.stFormSubmitButton > button span,
+.st-key-login_box [data-testid="stFormSubmitButton"] > button p,
+.st-key-login_box [data-testid="stFormSubmitButton"] > button span,
 [data-testid="stVerticalBlockBorderWrapper"] div.stButton > button[kind="primary"] p,
-[data-testid="stVerticalBlockBorderWrapper"] div.stButton > button[kind="primary"] span {
+[data-testid="stVerticalBlockBorderWrapper"] div.stButton > button[kind="primary"] span,
+[data-testid="stVerticalBlockBorderWrapper"] div.stFormSubmitButton > button p,
+[data-testid="stVerticalBlockBorderWrapper"] div.stFormSubmitButton > button span {
     color: #134E3A !important;
 }
 .st-key-login_box div.stButton > button[kind="primary"]:hover:not(:disabled),
-[data-testid="stVerticalBlockBorderWrapper"] div.stButton > button[kind="primary"]:hover:not(:disabled) {
+.st-key-login_box div.stFormSubmitButton > button:hover:not(:disabled),
+.st-key-login_box [data-testid="stFormSubmitButton"] > button:hover:not(:disabled),
+[data-testid="stVerticalBlockBorderWrapper"] div.stButton > button[kind="primary"]:hover:not(:disabled),
+[data-testid="stVerticalBlockBorderWrapper"] div.stFormSubmitButton > button:hover:not(:disabled) {
     background: #ECFDF5 !important;
 }
 </style>
