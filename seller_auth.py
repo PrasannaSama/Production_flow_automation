@@ -12,7 +12,9 @@ import uuid
 from cryptography.fernet import Fernet, InvalidToken
 from playwright.sync_api import sync_playwright
 
-BASE = 'https://hinchmart-seller-updated.vercel.app'
+import customer_backend
+
+BASE = os.environ.get('HINCHMART_PORTAL_URL', 'https://hinchmart-seller-updated.vercel.app')
 DEFAULT_SESSION_TTL = 12 * 3600  # 12 hours
 # Strict regexes prevent path traversal via crafted seller or job identifiers.
 _SELLER_ID_RE = re.compile(r'^seller_[0-9a-f]{12}$')
@@ -29,7 +31,7 @@ class WorkspaceError(Exception):
 
 @dataclass
 class SellerSession:
-    """In-memory handle for an authenticated seller's encrypted browser session."""
+    """In-memory handle for an authenticated seller's encrypted browser/API session."""
 
     seller_id: str
     email: str
@@ -37,6 +39,9 @@ class SellerSession:
     expires_at: float
     enc_state_path: str
     key_bytes: bytes
+    jwt_token: str | None = None
+    api_seller_id: int | None = None
+    jwt_expires_at: float | None = None
 
 
 def derive_seller_id(email: str) -> str:
@@ -116,7 +121,30 @@ def is_session_expired(session: SellerSession | None) -> bool:
     """Check whether a SellerSession is missing or past its expiration timestamp."""
     if session is None:
         return True
-    return time.time() >= session.expires_at
+    now = time.time()
+    if now >= session.expires_at:
+        return True
+    if session.jwt_token and customer_backend.is_jwt_expired(session.jwt_token):
+        return True
+    if session.jwt_expires_at is not None and now >= session.jwt_expires_at:
+        return True
+    return False
+
+
+def _extract_jwt_from_storage_state(state: dict) -> str | None:
+    """Best-effort extraction of a HinchMart JWT from Playwright storage_state localStorage."""
+    if not isinstance(state, dict):
+        return None
+    for origin in state.get('origins') or []:
+        for item in origin.get('localStorage') or []:
+            name = str(item.get('name') or '').lower()
+            val = str(item.get('value') or '').strip()
+            if not val:
+                continue
+            if name in ('token', 'accesstoken', 'access_token', 'hinchmart_token', 'jwt') and val.count('.') == 2:
+                if not customer_backend.is_jwt_expired(val):
+                    return val
+    return None
 
 
 def authenticate_seller(
@@ -127,12 +155,44 @@ def authenticate_seller(
     timeout_ms: int = 120000,
     _playwright_factory=None,
 ) -> SellerSession:
-    """Authenticate an existing HinchMart seller via headless Playwright against the deployed portal."""
+    """Authenticate an existing HinchMart seller via CustomerBackend API (or Playwright fallback)."""
     email_clean = (email or '').strip()
     if not email_clean or '@' not in email_clean or not password:
         raise AuthError('Please enter both your HinchMart seller email and password.')
 
     seller_id = derive_seller_id(email_clean)
+
+    # Prefer direct REST API JWT authentication whenever CustomerBackend URL is configured.
+    api_base = (os.environ.get('HINCHMART_API_BASE_URL') or os.environ.get('CUSTOMER_BACKEND_URL') or '').strip()
+    fb_api_key = os.environ.get('HINCHMART_FIREBASE_API_KEY', '').strip()
+    env_jwt = os.environ.get('HINCHMART_SELLER_JWT', '').strip()
+    if _playwright_factory is None and api_base:
+        try:
+            client = customer_backend.CustomerBackendClient(base_url=api_base, firebase_api_key=fb_api_key)
+            if env_jwt:
+                auth_res = client.set_access_token(env_jwt)
+                me = client.get_current_user()
+                auth_res.seller_id = me.get('sellerId')
+                auth_res.email = me.get('email') or email_clean
+                if str(me.get('role') or '').upper() == 'ADMIN' or auth_res.seller_id is None:
+                    raise AuthError('Account does not have an approved seller profile.')
+            else:
+                auth_res = client.authenticate_with_password(email_clean, password, firebase_api_key=fb_api_key or None)
+            now = time.time()
+            return SellerSession(
+                seller_id=seller_id,
+                email=auth_res.email or email_clean,
+                authenticated_at=now,
+                expires_at=min(now + ttl_seconds, auth_res.expires_at),
+                enc_state_path='',
+                key_bytes=b'',
+                jwt_token=auth_res.access_token,
+                api_seller_id=auth_res.seller_id,
+                jwt_expires_at=auth_res.expires_at,
+            )
+        except customer_backend.CustomerBackendError as exc:
+            raise AuthError(str(exc)) from exc
+
     # Allow tests to inject a mock Playwright factory instead of launching Chromium.
     pw_factory = _playwright_factory or sync_playwright
 
@@ -180,6 +240,14 @@ def authenticate_seller(
         f.write(_encrypt_state(raw, key))
 
     now = time.time()
+    jwt_token = _extract_jwt_from_storage_state(state)
+    jwt_expires_at = None
+    if jwt_token:
+        try:
+            jwt_expires_at = float(customer_backend.decode_jwt_payload(jwt_token)['exp'])
+        except Exception:
+            jwt_expires_at = None
+
     return SellerSession(
         seller_id=seller_id,
         email=email_clean,
@@ -187,6 +255,8 @@ def authenticate_seller(
         expires_at=now + ttl_seconds,
         enc_state_path=enc_path,
         key_bytes=key,
+        jwt_token=jwt_token,
+        jwt_expires_at=jwt_expires_at,
     )
 
 
@@ -204,6 +274,10 @@ def decrypt_storage_state_to_temp(session: SellerSession) -> str:
         os.write(fd, raw)
     finally:
         os.close(fd)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
     return tmp_path
 
 

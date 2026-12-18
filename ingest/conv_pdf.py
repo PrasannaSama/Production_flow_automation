@@ -25,8 +25,13 @@ def ingest_pdf(
     # Store a path relative to out_dir so manifest/page references stay portable across directories
     rel_pdf = os.path.relpath(os.path.abspath(pdf_path), os.path.abspath(out_dir))
     # Open the PDF with PyMuPDF to inspect page count and validate readability
-    doc = fitz.open(pdf_path)
     try:
+        doc = fitz.open(pdf_path)
+    except Exception as e:
+        raise IngestError(f'Could not open PDF "{source_name}": {e}') from e
+    try:
+        if doc.needs_pass:
+            raise IngestError('Encrypted or password-protected PDFs are not supported.')
         # Count total pages to enforce non-empty and upper-bound budget checks
         n_pages = len(doc)
         if n_pages == 0:

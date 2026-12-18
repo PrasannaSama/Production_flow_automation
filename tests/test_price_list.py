@@ -445,3 +445,19 @@ def test_excluded_products_do_not_block_upload():
         _prod('ACME-SKIP', 'SKIP', price=None, include=False),
     ]
     assert uploader.validate_upload_prices(prods) == []
+
+
+def test_multisheet_xlsx_with_empty_sheet_does_not_abort(tmp_path):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws_empty = wb.active
+    ws_empty.title = 'Blank'
+    ws_data = wb.create_sheet('Prices')
+    ws_data.append(['Product Code', 'Dealer Price'])
+    ws_data.append(['KS2311', 1250])
+    xlsx_path = tmp_path / 'multi.xlsx'
+    wb.save(xlsx_path)
+
+    entries = price_list.extract_entries(str(xlsx_path))
+    assert any(e.get('norm_code') == 'KS2311' and e.get('price') == 1250.0 for e in entries)
+    assert any(e.get('extraction_error') and 'Blank' in str(e.get('source_location', '')) for e in entries)

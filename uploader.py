@@ -1,9 +1,11 @@
 """uploader.py - fills the HinchMart 'Add Product' form for each product (port of the tested add_products.js)."""
-import csv, hashlib, math, os, re
+import csv, hashlib, json, math, os, re, tempfile
 from datetime import datetime
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
-BASE = 'https://hinchmart-seller-updated.vercel.app'
+import customer_backend
+
+BASE = os.environ.get('HINCHMART_PORTAL_URL', 'https://hinchmart-seller-updated.vercel.app')
 
 
 def validate_product_price(p, require_price_source=False, confirm_prices=False):
@@ -157,7 +159,11 @@ def _start_browser_context(pw, headless, auth_file, email, password):
     """Launch Chromium, load saved storage_state if present, and verify login."""
     browser = pw.chromium.launch(headless=headless)
     try:
-        ctx = browser.new_context(storage_state=auth_file) if os.path.exists(auth_file) else browser.new_context()
+        ctx = (
+            browser.new_context(storage_state=auth_file)
+            if os.path.exists(auth_file) and os.path.getsize(auth_file) > 0
+            else browser.new_context()
+        )
         ctx.set_default_timeout(60000)
         login_page = ctx.new_page()
         try:
@@ -189,16 +195,27 @@ def _wait_for_product_creation(page, error_screenshot, timeout=15000):
         )
     except PlaywrightTimeoutError:
         try:
-            # Scroll to top so inline validation alerts are visible in the full-page screenshot.
-            page.evaluate('window.scrollTo(0, 0)')
+            # Scroll both window and any scrollable form container to top so inline alerts are visible.
+            page.evaluate("""() => {
+                window.scrollTo(0, 0);
+                document.querySelectorAll('main, [class*="overflow-y-auto"], [class*="overflow-auto"]').forEach(el => {
+                    el.scrollTop = 0;
+                });
+            }""")
         except Exception:
             pass
         page.screenshot(path=error_screenshot, full_page=True)
         try:
-            msgs = page.locator('[role="alert"], .text-red-500, .text-destructive').all_inner_texts()
-            clean = [re.sub(r'\s+', ' ', m).strip() for m in msgs if m and m.strip()]
+            msgs = page.locator(
+                '[role="alert"], [data-sonner-toast], [role="status"], .Toastify__toast, .text-red-500, .text-destructive'
+            ).all_inner_texts()
+            clean = [
+                re.sub(r'\s+', ' ', m).strip()
+                for m in msgs
+                if m and m.strip() and m.strip() != '*'
+            ]
             if clean:
-                return 'CHECK_FORM_STAYED_OPEN: ' + '; '.join(clean)[:140]
+                return 'CHECK_FORM_STAYED_OPEN: ' + '; '.join(dict.fromkeys(clean))[:160]
         except Exception:
             pass
         return 'CHECK_FORM_STAYED_OPEN'
@@ -212,6 +229,12 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
         raise ValueError('Category / Subcategory / Brand not chosen')
 
     _open(page, f'{BASE}/seller/products/add')
+    if '/login' in str(page.url):
+        # Allow client-side auth hydration a moment to redirect away from /login before failing.
+        try:
+            page.wait_for_url(lambda url: '/login' not in str(url), timeout=8000)
+        except Exception:
+            pass
     if '/login' in str(page.url):
         raise RuntimeError('Session redirected to /login before loading product form.')
     if '/unauthorized' in str(page.url):
@@ -299,15 +322,220 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
     if dry_run:
         return 'DRY_RUN_OK'
 
-    page.get_by_role('button', name='Create Product').click()
-    return _wait_for_product_creation(
+    return _submit_and_wait_for_creation(
         page, os.path.join(shots_dir, f'{p["sku"]}_ERROR.png'),
     )
 
 
+def _extract_response_message(resp):
+    """Extract a concise error/status message from a Playwright API response without raising."""
+    try:
+        body = resp.text() or ''
+    except Exception:
+        return ''
+    try:
+        data = json.loads(body)
+        if isinstance(data, dict):
+            msg = data.get('message') or data.get('error') or data.get('detail') or ''
+            if msg:
+                return re.sub(r'\s+', ' ', str(msg)).strip()[:140]
+    except Exception:
+        pass
+    return re.sub(r'\s+', ' ', body).strip()[:140]
+
+
+def _submit_and_wait_for_creation(page, error_screenshot):
+    """Click Create Product, capture any POST API response, and distinguish CREATED vs HTTP errors vs timeout."""
+    api_outcomes = []
+
+    def _on_response(resp):
+        try:
+            req = resp.request
+            if req.method not in ('POST', 'PUT'):
+                return
+            url = str(resp.url).lower()
+            # Ignore third-party analytics/telemetry; focus on portal/backend product endpoints.
+            if any(skip in url for skip in ('vercel-insights', 'google-analytics', 'sentry', 'clarity')):
+                return
+            api_outcomes.append((resp.status, url, _extract_response_message(resp)))
+        except Exception:
+            pass
+
+    has_events = hasattr(page, 'on') and hasattr(page, 'remove_listener')
+    if has_events:
+        page.on('response', _on_response)
+    try:
+        page.get_by_role('button', name='Create Product').click()
+        status = _wait_for_product_creation(page, error_screenshot)
+        if status == 'CREATED':
+            return 'CREATED'
+
+        # If no POST response arrived within 15s (e.g. slow multi-image upload), wait up to 25s more.
+        if has_events and not api_outcomes:
+            try:
+                page.wait_for_url(
+                    lambda url: '/products/add' not in str(url),
+                    timeout=25000,
+                    wait_until='domcontentloaded',
+                )
+                return 'CREATED'
+            except PlaywrightTimeoutError:
+                pass
+
+        for http_status, _url, msg in reversed(api_outcomes):
+            if 400 <= http_status < 600:
+                detail = f': {msg}' if msg else ''
+                return f'ERROR HTTP {http_status}{detail}'
+        for http_status, _url, _msg in reversed(api_outcomes):
+            if 200 <= http_status < 300:
+                return 'CREATED'
+        return status
+    finally:
+        if has_events:
+            try:
+                page.remove_listener('response', _on_response)
+            except Exception:
+                pass
+
+
+def _collect_local_images(base_dir, product):
+    """Collect valid local image paths with active_image first."""
+    import image_tools as imt
+    image_paths = []
+    active = imt.active_image_path(base_dir, product)
+    if active and os.path.isfile(active):
+        image_paths.append(active)
+    for img in product.get('images') or []:
+        if img == product.get('active_image'):
+            continue
+        abs_img = os.path.abspath(os.path.join(base_dir, img))
+        if os.path.isfile(abs_img) and abs_img not in image_paths:
+            image_paths.append(abs_img)
+    return image_paths
+
+
+def upload_products_api(
+    products,
+    email='',
+    password='',
+    out_dir='.',
+    dry_run=True,
+    default_price=None,
+    on_progress=None,
+    confirm_prices=False,
+    client=None,
+    jwt_token=None,
+    api_base_url=None,
+):
+    """Upload products directly via CustomerBackend REST API without opening a browser."""
+    blocked = validate_upload_prices(
+        products, require_price_source=not dry_run, confirm_prices=confirm_prices,
+    )
+    if blocked:
+        details = '; '.join(format_upload_price_errors(
+            products, require_price_source=not dry_run, confirm_prices=confirm_prices,
+        )[:10])
+        raise ValueError(f'Upload blocked due to invalid/missing/unconfirmed prices: {details}')
+
+    if client is None:
+        token = (jwt_token or os.environ.get('HINCHMART_SELLER_JWT') or '').strip() or None
+        client = customer_backend.CustomerBackendClient(
+            base_url=api_base_url,
+            access_token=token,
+        )
+
+    if not dry_run and (client.auth is None or customer_backend.is_jwt_expired(client.auth.access_token)):
+        client.authenticate_with_password(email, password, require_seller=True)
+
+    results = []
+    todo = [p for p in products if p.get('include', True)]
+    for i, p in enumerate(todo, 1):
+        try:
+            if not dry_run and already_created(out_dir, p['sku']):
+                status = 'SKIPPED_ALREADY_CREATED'
+            else:
+                cat = p.get('catalog') or {}
+                if not (cat.get('category') and cat.get('subcategory') and cat.get('brand')):
+                    raise ValueError('Category / Subcategory / Brand not chosen')
+
+                price, err = validate_product_price(
+                    p, require_price_source=not dry_run, confirm_prices=confirm_prices,
+                )
+                if err:
+                    raise ValueError(f'Blocked upload for {p.get("sku", "UNKNOWN")}: {err}')
+
+                image_paths = _collect_local_images(out_dir, p)
+                if not image_paths and not dry_run:
+                    raise ValueError(f'No valid local images found for {p.get("sku", "UNKNOWN")}.')
+
+                brand_raw = cat.get('brand')
+                brand_id = int(brand_raw) if str(brand_raw).isdigit() else client.resolve_brand_id(
+                    brand_raw,
+                    category_id=int(cat['category']) if str(cat.get('category')).isdigit() else None,
+                    subcategory_id=int(cat['subcategory']) if str(cat.get('subcategory')).isdigit() else None,
+                )
+                if brand_id is None:
+                    raise ValueError(f'Could not map brand {brand_raw!r} to a backend brandId.')
+
+                if dry_run:
+                    product_copy = dict(p)
+                    product_copy['price'] = price
+                    client.build_product_payload(product_copy, image_urls=['https://dry-run.local/image.jpg'], brand_id=brand_id)
+                    status = 'DRY_RUN_OK'
+                else:
+                    if p.get('sku') and client.product_exists_by_sku(p['sku']):
+                        status = 'SKIPPED_ALREADY_CREATED'
+                    else:
+                        uploaded_urls = [client.upload_image(img_path, folder='products') for img_path in image_paths]
+                        product_copy = dict(p)
+                        product_copy['price'] = price
+                        payload = client.build_product_payload(product_copy, image_urls=uploaded_urls, brand_id=brand_id)
+                        created = client.create_product(payload, check_duplicate=False)
+                        pid = created.get('id') or created.get('productId') or ''
+                        status = f'CREATED | {pid}' if pid else 'CREATED'
+        except customer_backend.DuplicateProductError:
+            status = 'SKIPPED_ALREADY_CREATED'
+        except Exception as e:
+            status = 'ERROR ' + re.sub(r'\s+', ' ', str(e))[:160]
+
+        try:
+            _log(out_dir, p['sku'], p['title'], status)
+        except OSError as e:
+            log_error = re.sub(r'\s+', ' ', str(e))[:180]
+            status = f'{status} | RESULTS_LOG_WRITE_FAILED: {log_error}'
+
+        results.append({'sku': p['sku'], 'title': p['title'], 'status': status})
+        if on_progress:
+            on_progress(i, len(todo), p['sku'], status)
+
+    return results
+
+
 def upload_products(products, email, password, out_dir='.', dry_run=True, headless=True,
-                    default_price=None, on_progress=None, confirm_prices=False, auth_file=None):
-    """Returns a list of {'sku','title','status'}. on_progress(i, n, sku, status) is called after each product."""
+                    default_price=None, on_progress=None, confirm_prices=False, auth_file=None,
+                    use_api=None, client=None, jwt_token=None, api_base_url=None):
+    """Returns a list of {'sku','title','status'}. Prefers CustomerBackend REST API when configured."""
+    api_configured = bool(
+        client is not None
+        or jwt_token
+        or api_base_url
+        or os.environ.get('HINCHMART_API_BASE_URL')
+        or os.environ.get('CUSTOMER_BACKEND_URL')
+    )
+    if use_api is True or (use_api is None and api_configured):
+        return upload_products_api(
+            products,
+            email=email,
+            password=password,
+            out_dir=out_dir,
+            dry_run=dry_run,
+            default_price=default_price,
+            on_progress=on_progress,
+            confirm_prices=confirm_prices,
+            client=client,
+            jwt_token=jwt_token,
+            api_base_url=api_base_url,
+        )
     # Fail fast before launching Playwright if any included product lacks a valid/confirmed price.
     blocked = validate_upload_prices(
         products, require_price_source=not dry_run, confirm_prices=confirm_prices,
@@ -318,70 +546,80 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
         )[:10])
         raise ValueError(f'Upload blocked due to invalid/missing/unconfirmed prices: {details}')
     results = []
+    temp_auth_file = None
     if auth_file is None:
-        auth_file = os.path.join(out_dir, 'auth_' + hashlib.md5((email or '').lower().encode()).hexdigest()[:8] + '.json')
+        with tempfile.NamedTemporaryFile(prefix='auth_', suffix='.json', delete=False) as tf:
+            temp_auth_file = tf.name
+        auth_file = temp_auth_file
     shots_dir = os.path.join(out_dir, 'shots')
     todo = [p for p in products if p.get('include', True)]
-    with sync_playwright() as pw:
-        browser, ctx = _start_browser_context(pw, headless, auth_file, email, password)
-        try:
-            for i, p in enumerate(todo, 1):
-                page = None
-                try:
-                    if not dry_run and already_created(out_dir, p['sku']):
-                        status = 'SKIPPED_ALREADY_CREATED'
-                    else:
-                        if not browser.is_connected():
-                            browser, ctx = _start_browser_context(
-                                pw, headless, auth_file, email, password,
-                            )
-                        try:
-                            page = ctx.new_page()
-                        except PlaywrightError:
-                            # Context can close unexpectedly on long runs; restart and retry page creation.
-                            browser, ctx = _restart_browser_context(
-                                pw, browser, headless, auth_file, email, password,
-                            )
-                            page = ctx.new_page()
-                        try:
-                            status = _fill_product(
-                                page, p, out_dir, default_price, dry_run, shots_dir,
-                                confirm_prices=confirm_prices,
-                            )
-                        except RuntimeError as e:
-                            # If the session expired mid-batch, re-authenticate once and retry this product.
-                            if 'redirected to /login' in str(e) and email and password:
-                                _login(page, ctx, email, password, auth_file)
+    try:
+        with sync_playwright() as pw:
+            browser, ctx = _start_browser_context(pw, headless, auth_file, email, password)
+            try:
+                for i, p in enumerate(todo, 1):
+                    page = None
+                    try:
+                        if not dry_run and already_created(out_dir, p['sku']):
+                            status = 'SKIPPED_ALREADY_CREATED'
+                        else:
+                            if not browser.is_connected():
+                                browser, ctx = _start_browser_context(
+                                    pw, headless, auth_file, email, password,
+                                )
+                            try:
+                                page = ctx.new_page()
+                            except PlaywrightError:
+                                # Context can close unexpectedly on long runs; restart and retry page creation.
+                                browser, ctx = _restart_browser_context(
+                                    pw, browser, headless, auth_file, email, password,
+                                )
+                                page = ctx.new_page()
+                            try:
                                 status = _fill_product(
                                     page, p, out_dir, default_price, dry_run, shots_dir,
                                     confirm_prices=confirm_prices,
                                 )
-                            else:
-                                raise
-                except Exception as e:
-                    # Truncate Playwright's verbose call log so status cells stay readable.
-                    status = 'ERROR ' + re.sub(r'\s+', ' ', str(e)).split('Call log')[0][:160]
+                            except RuntimeError as e:
+                                # If the session expired mid-batch, re-authenticate once and retry this product.
+                                if 'redirected to /login' in str(e) and email and password:
+                                    _login(page, ctx, email, password, auth_file)
+                                    status = _fill_product(
+                                        page, p, out_dir, default_price, dry_run, shots_dir,
+                                        confirm_prices=confirm_prices,
+                                    )
+                                else:
+                                    raise
+                    except Exception as e:
+                        # Truncate Playwright's verbose call log so status cells stay readable.
+                        status = 'ERROR ' + re.sub(r'\s+', ' ', str(e)).split('Call log')[0][:160]
+                    try:
+                        _log(out_dir, p['sku'], p['title'], status)
+                    except OSError as e:
+                        log_error = re.sub(r'\s+', ' ', str(e))[:180]
+                        status = f'{status} | RESULTS_LOG_WRITE_FAILED: {log_error}'
+                    finally:
+                        if page is not None and not page.is_closed():
+                            try:
+                                page.close()
+                            except PlaywrightError:
+                                pass
+                    results.append({'sku': p['sku'], 'title': p['title'], 'status': status})
+                    if on_progress:
+                        on_progress(i, len(todo), p['sku'], status)
+            finally:
                 try:
-                    _log(out_dir, p['sku'], p['title'], status)
-                except OSError as e:
-                    log_error = re.sub(r'\s+', ' ', str(e))[:180]
-                    status = f'{status} | RESULTS_LOG_WRITE_FAILED: {log_error}'
-                finally:
-                    if page is not None and not page.is_closed():
-                        try:
-                            page.close()
-                        except PlaywrightError:
-                            pass
-                results.append({'sku': p['sku'], 'title': p['title'], 'status': status})
-                if on_progress:
-                    on_progress(i, len(todo), p['sku'], status)
-        finally:
+                    ctx.close()
+                except Exception:
+                    pass
+                if browser.is_connected():
+                    browser.close()
+    finally:
+        if temp_auth_file and os.path.exists(temp_auth_file):
             try:
-                ctx.close()
-            except Exception:
+                os.remove(temp_auth_file)
+            except OSError:
                 pass
-            if browser.is_connected():
-                browser.close()
     return results
 
 
@@ -395,16 +633,21 @@ if __name__ == '__main__':
     ap.add_argument('--confirm-prices', action='store_true',
                     help='seller explicitly confirms included prices with no recorded source')
     ap.add_argument('--auth-file', default=None, help='isolated seller storage_state JSON path')
+    ap.add_argument('--use-api', action='store_true', help='force CustomerBackend REST API upload')
+    ap.add_argument('--jwt-stdin', action='store_true', help='read HinchMart seller JWT from stdin')
     a = ap.parse_args()
-    email, password = os.environ.get('SELLER_EMAIL', ''), os.environ.get('SELLER_PASSWORD', '')
-    if not a.auth_file and not (email and password):
-        print('FATAL|Set SELLER_EMAIL and SELLER_PASSWORD or pass --auth-file', flush=True); sys.exit(1)
+    email = os.environ.get('SELLER_EMAIL', '')
+    password = os.environ.get('SELLER_PASSWORD', '')
+    jwt_token = sys.stdin.read().strip() if a.jwt_stdin else os.environ.get('HINCHMART_SELLER_JWT', '')
+    if not a.auth_file and not jwt_token and not (email and password):
+        print('FATAL|Pass --auth-file, --jwt-stdin, or set SELLER_EMAIL and SELLER_PASSWORD / HINCHMART_SELLER_JWT', flush=True); sys.exit(1)
     prods = json.load(open(os.path.join(a.out_dir, 'products.json'), encoding='utf8'))
     def prog(i, n, sku, status):
         print(f'RESULT|{i}|{n}|{sku}|{status}', flush=True)
     try:
         upload_products(prods, email, password, a.out_dir, dry_run=not a.live, headless=a.headless,
                         default_price=a.default_price, on_progress=prog,
-                        confirm_prices=a.confirm_prices, auth_file=a.auth_file)
+                        confirm_prices=a.confirm_prices, auth_file=a.auth_file,
+                        use_api=True if a.use_api else None, jwt_token=jwt_token or None)
     except Exception as e:
         print('FATAL|' + str(e), flush=True); sys.exit(1)

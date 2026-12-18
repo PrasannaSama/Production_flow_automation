@@ -244,3 +244,19 @@ def test_url_redirects_html_size_and_valid_download(tmp_path):
     assert dl.filename == 'prod.png'
     assert dl.kind == 'png'
     assert os.path.exists(dl.path)
+
+
+def test_ooxml_external_relationship_rejected(tmp_path):
+    from ingest.safe_zip import check_ooxml_zip
+    docx = str(tmp_path / 'ext.docx')
+    with zipfile.ZipFile(docx, 'w') as zf:
+        zf.writestr('[Content_Types].xml', '<Types/>')
+        zf.writestr(
+            'word/_rels/document.xml.rels',
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            'Target="http://evil.example/leak.png" TargetMode="External"/>'
+            '</Relationships>',
+        )
+    with pytest.raises(SecurityError, match='external relationship'):
+        check_ooxml_zip(docx)

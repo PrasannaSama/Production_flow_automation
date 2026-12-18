@@ -18,3 +18,5 @@ defusedxml==0.7.1
 charset-normalizer==3.5.3
 pywin32==312; sys_platform == "win32"
 ddgs==9.16.1
+cryptography==51.0.1
+requests==2.34.2

@@ -475,3 +475,29 @@ def test_uploader_stops_once_when_restored_session_redirects_to_login(tmp_path, 
     ]
     with pytest.raises(RuntimeError, match='Seller session expired or rejected'):
         uploader.upload_products(prods, 'a@b.com', '', out_dir=str(tmp_path), dry_run=True, auth_file=str(tmp_path / 'a.json'))
+
+
+def test_login_does_not_retain_password_in_session_state(tmp_path, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+
+    fake_sess = seller_auth.SellerSession(
+        seller_id='seller_abc123def456',
+        email='seller@example.com',
+        authenticated_at=time.time(),
+        expires_at=time.time() + 3600,
+        enc_state_path='',
+        key_bytes=b'',
+        jwt_token=None,
+    )
+    monkeypatch.setattr(seller_auth, 'authenticate_seller', lambda *_a, **_kw: fake_sess)
+
+    at = AppTest.from_file(os.path.join(os.path.dirname(__file__), '..', 'app.py'))
+    at.run(timeout=20)
+    at.text_input(key='login_email').set_value('seller@example.com')
+    at.text_input(key='login_password').set_value('super-secret-pw')
+    at.button[0].click().run(timeout=20)
+
+    assert not [e.value for e in at.error]
+    assert 'seller_session' in at.session_state
+    assert '_mem_pw' not in at.session_state
+    assert 'login_password' not in at.session_state or not at.session_state['login_password']

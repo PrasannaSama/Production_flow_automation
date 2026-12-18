@@ -121,7 +121,7 @@ def _iter_csv_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
             for idx, row in enumerate(reader):
                 if idx >= limits.table_max_rows:
                     break
-                yield [_fmt_cell(c) for c in row]
+                yield [_fmt_cell(c) for c in row[:limits.table_max_cols]]
 
     yield SheetData(name='CSV', rows=_rows(), images_by_cell={})
 
@@ -234,7 +234,10 @@ def _iter_xlsx_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
     """
     check_ooxml_zip(path, limits)
     imgs_by_sheet = _extract_xlsx_images(path, limits)
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except Exception as e:
+        raise IngestError(f'Could not open XLSX file: {e}') from e
     try:
         for sname in wb.sheetnames:
             ws = wb[sname]
@@ -244,7 +247,7 @@ def _iter_xlsx_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
                 for idx, row in enumerate(sheet.iter_rows(values_only=True)):
                     if idx >= limits.table_max_rows:
                         break
-                    yield [_fmt_cell(c) for c in row]
+                    yield [_fmt_cell(c) for c in row[:limits.table_max_cols]]
 
             yield SheetData(name=sname, rows=_rows(), images_by_cell=imgs_by_sheet.get(sname, {}))
     finally:
@@ -269,7 +272,7 @@ def _iter_xls_sheets(path: str, limits: Limits) -> Iterator[SheetData]:
                 """Yield formatted rows for this XLS sheet up to limits.table_max_rows."""
                 for r in range(min(sheet.nrows, limits.table_max_rows)):
                     row_vals = []
-                    for c in range(sheet.ncols):
+                    for c in range(min(sheet.ncols, limits.table_max_cols)):
                         cell = sheet.cell(r, c)
                         if cell.ctype == xlrd.XL_CELL_DATE:
                             try:
@@ -476,87 +479,92 @@ def ingest_table(
     page_idx = start_index
     budget = max_pages_budget if max_pages_budget is not None else limits.max_pages
 
-    for sheet in sheets:
-        # Collect non-empty rows while preserving original 0-based row indices for image anchors
-        indexed_rows: list[tuple[int, list[str]]] = []
-        for r_idx, row in enumerate(sheet.rows):
-            # Trim trailing empty cells
-            while row and not row[-1]:
-                row.pop()
-            if any(row) or any(r == r_idx for (r, _) in sheet.images_by_cell):
-                indexed_rows.append((r_idx, row))
+    try:
+        for sheet in sheets:
+            # Precompute row indices that contain anchored images for O(1) lookup per row
+            rows_with_images = {r for r, _ in sheet.images_by_cell}
+            # Collect non-empty rows while preserving original 0-based row indices for image anchors
+            indexed_rows: list[tuple[int, list[str]]] = []
+            for r_idx, row in enumerate(sheet.rows):
+                # Trim trailing empty cells
+                while row and not row[-1]:
+                    row.pop()
+                if any(row) or r_idx in rows_with_images:
+                    indexed_rows.append((r_idx, row))
 
-        if not indexed_rows:
-            notes.append(f'{source_name} ({sheet.name}): empty sheet skipped.')
-            continue
+            if not indexed_rows:
+                notes.append(f'{source_name} ({sheet.name}): empty sheet skipped.')
+                continue
 
-        # Detect a single-cell title row above a multi-column header row and promote it to a banner
-        subtitle_banner = ''
-        if (
-            len(indexed_rows) >= 2
-            and sum(1 for c in indexed_rows[0][1] if c) <= 1
-            and sum(1 for c in indexed_rows[1][1] if c) >= 2
-        ):
-            subtitle_banner = ' '.join(c for c in indexed_rows[0][1] if c)
-            header_row = indexed_rows[1][1]
-            data_rows = indexed_rows[2:]
-        else:
-            header_row = indexed_rows[0][1]
-            data_rows = indexed_rows[1:]
+            # Detect a single-cell title row above a multi-column header row and promote it to a banner
+            subtitle_banner = ''
+            if (
+                len(indexed_rows) >= 2
+                and sum(1 for c in indexed_rows[0][1] if c) <= 1
+                and sum(1 for c in indexed_rows[1][1] if c) >= 2
+            ):
+                subtitle_banner = ' '.join(c for c in indexed_rows[0][1] if c)
+                header_row = indexed_rows[1][1]
+                data_rows = indexed_rows[2:]
+            else:
+                header_row = indexed_rows[0][1]
+                data_rows = indexed_rows[1:]
 
-        # Keep single-row sheets renderable by treating the lone row as data as well
-        if not data_rows:
-            data_rows = [indexed_rows[0]]
+            # Keep single-row sheets renderable by treating the lone row as data as well
+            if not data_rows:
+                data_rows = [indexed_rows[0]]
 
-        max_cols = max(
-            [len(header_row)]
-            + [len(r) for _, r in data_rows]
-            + [c + 1 for (_, c) in sheet.images_by_cell]
-        )
-        max_cols = max(1, max_cols)
-        chunks = _col_chunks(max_cols, limits.table_cols_per_page)
-        # Use fewer rows per page when images are present so tall thumbnail rows fit cleanly
-        rows_per_page = 14 if sheet.images_by_cell else limits.table_rows_per_page
+            max_cols = max(
+                [len(header_row)]
+                + [len(r) for _, r in data_rows]
+                + [min(c + 1, limits.table_max_cols) for (_, c) in sheet.images_by_cell]
+            )
+            max_cols = max(1, min(max_cols, limits.table_max_cols))
+            chunks = _col_chunks(max_cols, limits.table_cols_per_page)
+            # Use fewer rows per page when images are present so tall thumbnail rows fit cleanly
+            rows_per_page = 14 if sheet.images_by_cell else limits.table_rows_per_page
 
-        for col_indices in chunks:
-            for off in range(0, len(data_rows), rows_per_page):
-                if len(pages) >= budget:
-                    raise IngestError(
-                        f'"{source_name}" exceeds page budget ({budget} pages). Split the file or reduce rows.'
+            for col_indices in chunks:
+                for off in range(0, len(data_rows), rows_per_page):
+                    if len(pages) >= budget:
+                        raise IngestError(
+                            f'"{source_name}" exceeds page budget ({budget} pages). Split the file or reduce rows.'
+                        )
+                    batch = data_rows[off:off + rows_per_page]
+                    img, txt = _render_table_page(
+                        source_name=source_name,
+                        sheet_name=sheet.name,
+                        header_row=header_row,
+                        body_rows=batch,
+                        col_indices=col_indices,
+                        images_by_cell=sheet.images_by_cell,
+                        subtitle_banner=subtitle_banner,
                     )
-                batch = data_rows[off:off + rows_per_page]
-                img, txt = _render_table_page(
-                    source_name=source_name,
-                    sheet_name=sheet.name,
-                    header_row=header_row,
-                    body_rows=batch,
-                    col_indices=col_indices,
-                    images_by_cell=sheet.images_by_cell,
-                    subtitle_banner=subtitle_banner,
-                )
-                rel_img = f'normalized/{page_idx:04d}.png'
-                rel_txt = f'text/{page_idx:04d}.txt'
-                abs_img = os.path.join(out_dir, rel_img)
-                abs_txt = os.path.join(out_dir, rel_txt)
-                save_png(img, abs_img)
-                os.makedirs(os.path.dirname(abs_txt), exist_ok=True)
-                with open(abs_txt, 'w', encoding='utf8') as tf:
-                    tf.write(txt)
+                    rel_img = f'normalized/{page_idx:04d}.png'
+                    rel_txt = f'text/{page_idx:04d}.txt'
+                    abs_img = os.path.join(out_dir, rel_img)
+                    abs_txt = os.path.join(out_dir, rel_txt)
+                    save_png(img, abs_img)
+                    os.makedirs(os.path.dirname(abs_txt), exist_ok=True)
+                    with open(abs_txt, 'w', encoding='utf8') as tf:
+                        tf.write(txt)
 
-                r0 = batch[0][0] + 1
-                r1 = batch[-1][0] + 1
-                c_lbl = f'{_col_letter(col_indices[0])}..{_col_letter(col_indices[-1])}'
-                pages.append(Page(
-                    index=page_idx,
-                    kind='table',
-                    source_file=source_name,
-                    source_type=source_type,
-                    source_ref=f"Sheet '{sheet.name}' rows {r0}-{r1} cols {c_lbl}",
-                    sha256=sha256_file(abs_img),
-                    image_path=rel_img,
-                    text_path=rel_txt,
-                    text_src='extracted',
-                ))
-                page_idx += 1
+                    r0 = batch[0][0] + 1
+                    r1 = batch[-1][0] + 1
+                    c_lbl = f'{_col_letter(col_indices[0])}..{_col_letter(col_indices[-1])}'
+                    pages.append(Page(
+                        index=page_idx,
+                        kind='table',
+                        source_file=source_name,
+                        source_type=source_type,
+                        source_ref=f"Sheet '{sheet.name}' rows {r0}-{r1} cols {c_lbl}",
+                        sha256=sha256_file(abs_img),
+                        image_path=rel_img,
+                        text_path=rel_txt,
+                        text_src='extracted',
+                    ))
+                    page_idx += 1
+    finally:
+        sheets.close()
 
     return pages, notes

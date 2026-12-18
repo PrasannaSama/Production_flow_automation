@@ -246,7 +246,10 @@ def download_url(
         if remaining <= 0:
             raise IngestError('Download timed out.')
 
-        conn, resp = transport(scheme, pinned_ip, host, port, target, min(limits.url_connect_timeout, remaining))
+        try:
+            conn, resp = transport(scheme, pinned_ip, host, port, target, min(limits.url_connect_timeout, remaining))
+        except (OSError, ssl.SSLError, http.client.HTTPException, UnicodeError) as e:
+            raise IngestError(f'Failed to download URL: {e}') from e
         try:
             status = resp.status
             if status in (301, 302, 303, 307, 308):
@@ -312,7 +315,10 @@ def download_url(
                     while True:
                         if time.monotonic() > deadline:
                             raise IngestError('Download timed out while receiving the file.')
-                        chunk = resp.read(65536)
+                        try:
+                            chunk = resp.read(65536)
+                        except (OSError, ssl.SSLError, http.client.HTTPException, UnicodeError) as e:
+                            raise IngestError(f'Failed while reading URL response: {e}') from e
                         if not chunk:
                             break
                         received += len(chunk)

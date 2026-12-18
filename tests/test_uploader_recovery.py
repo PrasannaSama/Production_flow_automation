@@ -274,3 +274,43 @@ def test_upload_status_counts_include_form_stayed_open_details():
         {'status': 'CHECK_FORM_STAYED_OPEN: SKU already exists'},
     ])
     assert counts['form_stayed_open'] == 1
+
+
+def test_submit_and_wait_for_creation_uses_captured_http_response(monkeypatch):
+    class FakeResp:
+        def __init__(self, status, body):
+            self.status = status
+            self.url = 'https://seller.test/api/products'
+            self.request = type('Req', (), {'method': 'POST'})()
+            self._body = body
+
+        def text(self):
+            return self._body
+
+    class FakeSubmitPage:
+        def __init__(self, resp):
+            self._resp = resp
+            self._listeners = []
+
+        def on(self, event, fn):
+            if event == 'response':
+                self._listeners.append(fn)
+
+        def remove_listener(self, event, fn):
+            if event == 'response' and fn in self._listeners:
+                self._listeners.remove(fn)
+
+        def get_by_role(self, *_args, **_kwargs):
+            page = self
+            return type('Btn', (), {
+                'click': lambda _self: [fn(page._resp) for fn in list(page._listeners)],
+            })()
+
+    monkeypatch.setattr(uploader, '_wait_for_product_creation', lambda *_args: 'CHECK_FORM_STAYED_OPEN')
+
+    assert uploader._submit_and_wait_for_creation(
+        FakeSubmitPage(FakeResp(201, '{"ok": true}')), 'err.png',
+    ) == 'CREATED'
+    assert uploader._submit_and_wait_for_creation(
+        FakeSubmitPage(FakeResp(409, '{"message": "SKU already exists"}')), 'err.png',
+    ) == 'ERROR HTTP 409: SKU already exists'

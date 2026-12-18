@@ -291,8 +291,8 @@ def extract_entries(file):
         try:
             for sheet_name in workbook.sheet_names:
                 frame = pd.read_excel(workbook, sheet_name=sheet_name, header=None, dtype=str)
-                frame = _table_with_header(frame)
                 try:
+                    frame = _table_with_header(frame)
                     entries.extend(_extract_table_entries(frame, name, f'sheet {sheet_name}'))
                 except ValueError as exc:
                     entries.append(_new_entry('', None, f'{name} sheet {sheet_name}', name,

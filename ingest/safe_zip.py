@@ -4,6 +4,8 @@ import re
 import stat
 import zipfile
 
+import defusedxml.ElementTree as ET
+
 from .detect import SUPPORTED_EXTENSIONS, detect_file
 from .limits import DEFAULT_LIMITS, IngestError, Limits, SecurityError
 from .pages import WINDOWS_RESERVED
@@ -78,6 +80,8 @@ def check_ooxml_zip(path: str, limits: Limits = DEFAULT_LIMITS) -> None:
                 if info.file_size > limits.zip_max_entry_bytes:
                     raise SecurityError('Office XML entry exceeds size limit.')
                 entry_out = 0
+                is_rels = info.filename.lower().endswith('.rels')
+                rels_buf = bytearray() if is_rels else None
                 # Stream-decompress each entry in 64 KiB chunks to detect spoofed headers / bombs
                 with zf.open(info, 'r') as src:
                     while True:
@@ -94,6 +98,21 @@ def check_ooxml_zip(path: str, limits: Limits = DEFAULT_LIMITS) -> None:
                             ratio = entry_out / max(info.compress_size, 1)
                             if ratio > limits.zip_max_ratio:
                                 raise SecurityError('Office file compression ratio exceeds safety limit.')
+                        if rels_buf is not None:
+                            rels_buf.extend(chunk)
+                if rels_buf is not None:
+                    try:
+                        root = ET.fromstring(bytes(rels_buf))
+                    except ET.ParseError as e:
+                        raise IngestError(f'Corrupt Office relationship XML "{info.filename}": {e}') from e
+                    except Exception as e:
+                        raise SecurityError(f'Unsafe Office relationship XML "{info.filename}": {e}') from e
+                    for el in root.iter():
+                        if el.tag.split('}')[-1] == 'Relationship':
+                            if el.attrib.get('TargetMode', '').strip().lower() == 'external':
+                                raise SecurityError(
+                                    f'Office file contains external relationship in "{info.filename}", which is blocked.'
+                                )
     except SecurityError:
         raise
     except zipfile.BadZipFile as e:

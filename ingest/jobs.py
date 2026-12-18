@@ -13,7 +13,7 @@ from .conv_office import ingest_office
 from .conv_pdf import ingest_pdf
 from .conv_table import ingest_table
 from .detect import detect_file
-from .limits import DEFAULT_LIMITS, IngestError, Limits
+from .limits import DEFAULT_LIMITS, IngestError, Limits, SecurityError
 from .pages import Job, Page, sanitize_filename, sanitize_name, sha256_file
 from .safe_url import download_url
 from .safe_zip import extract_zip
@@ -170,6 +170,11 @@ def build_job(
                 files, znotes = extract_zip(dst, sub_ext_dir, limits=limits)
                 notes.extend(znotes)
                 for fpath, rel_disp in files:
+                    total_bytes += os.path.getsize(fpath)
+                    if total_bytes > limits.max_job_bytes:
+                        raise SecurityError(
+                            f'Total job size (including extracted archives) exceeds {limits.max_job_bytes // (1024 * 1024)} MB limit.'
+                        )
                     fkind = detect_file(fpath, declared_name=os.path.basename(fpath), limits=limits)
                     work_items.append((fpath, f'{disp}/{rel_disp}', fkind))
             else:

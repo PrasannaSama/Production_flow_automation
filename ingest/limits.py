@@ -53,6 +53,8 @@ class Limits:
     table_cols_per_page: int = 8
     # Cap total spreadsheet rows ingested to prevent runaway rendering of huge sheets.
     table_max_rows: int = 20_000
+    # Cap columns per spreadsheet row to bound memory and rendering work on wide sheets.
+    table_max_cols: int = 200
 
 
 # Provide a shared default Limits instance so callers do not need to instantiate one.

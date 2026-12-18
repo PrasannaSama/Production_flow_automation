@@ -89,6 +89,93 @@ def _convert_libreoffice(src_path: str, pdf_out_dir: str, limits: Limits) -> str
     return pdf_path
 
 
+_COM_WORKER_SCRIPT = r"""
+import ctypes
+import sys
+import pythoncom
+import win32com.client
+
+src_path, kind, pdf_out, pid_file = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+
+def _write_pid(app):
+    try:
+        hwnd = getattr(app, 'Hwnd', None)
+        if hwnd is None:
+            hwnd = getattr(app, 'HWND', None)
+        if hwnd:
+            pid = ctypes.c_ulong(0)
+            ctypes.windll.user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+            if pid.value:
+                with open(pid_file, 'w', encoding='ascii') as f:
+                    f.write(str(pid.value))
+    except Exception:
+        pass
+
+pythoncom.CoInitialize()
+app = None
+doc = None
+try:
+    if kind in ('doc', 'docx'):
+        app = win32com.client.DispatchEx('Word.Application')
+        app.Visible = False
+        app.DisplayAlerts = 0
+        try:
+            app.AutomationSecurity = 3
+        except Exception:
+            pass
+        _write_pid(app)
+        doc = app.Documents.Open(
+            src_path,
+            ConfirmConversions=False,
+            ReadOnly=True,
+            AddToRecentFiles=False,
+            NoEncodingDialog=True,
+            OpenAndRepair=False,
+        )
+        doc.ExportAsFixedFormat(pdf_out, 17)
+    elif kind in ('ppt', 'pptx'):
+        app = win32com.client.DispatchEx('PowerPoint.Application')
+        try:
+            app.AutomationSecurity = 3
+        except Exception:
+            pass
+        _write_pid(app)
+        doc = app.Presentations.Open(src_path, ReadOnly=True, Untitled=True, WithWindow=False)
+        doc.SaveAs(pdf_out, 32)
+    else:
+        raise RuntimeError(f'Unsupported COM kind: {kind}')
+finally:
+    try:
+        if doc is not None:
+            doc.Close(SaveChanges=False) if kind in ('doc', 'docx') else doc.Close()
+    except Exception:
+        pass
+    try:
+        if app is not None:
+            app.Quit()
+    except Exception:
+        pass
+    pythoncom.CoUninitialize()
+"""
+
+
+def _terminate_pid(pid: int) -> None:
+    """Force-terminate a hung Windows Office process by PID."""
+    if sys.platform != 'win32' or pid <= 0:
+        return
+    try:
+        import ctypes
+        PROCESS_TERMINATE = 0x0001
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+        if handle:
+            try:
+                ctypes.windll.kernel32.TerminateProcess(handle, 1)
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
 def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: Limits) -> str:
     """Convert an Office document to PDF via Windows Microsoft Office COM automation.
 
@@ -98,8 +185,8 @@ def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: 
         raise RuntimeError('MS Office COM only available on Windows')
     try:
         # Import pywin32 lazily so non-Windows or headless environments don't fail at import time
-        import pythoncom
-        import win32com.client
+        import pythoncom  # noqa: F401
+        import win32com.client  # noqa: F401
     except ImportError as e:
         raise RuntimeError(f'pywin32 not installed: {e}') from e
 
@@ -107,73 +194,32 @@ def _convert_ms_office_com(src_path: str, kind: str, pdf_out_path: str, limits: 
     abs_src = os.path.abspath(src_path)
     abs_pdf = os.path.abspath(pdf_out_path)
 
-    # Serialize COM automation calls and initialize COM apartment on the worker thread
-    with _OFFICE_LOCK:
-        pythoncom.CoInitialize()
-        app = None
-        doc = None
-        timed_out = threading.Event()
-
-        def _watchdog():
-            """Signal timeout if COM open/export hangs past limits.office_timeout."""
-            timed_out.set()
-
-        # Start a daemon watchdog timer because COM calls don't accept a native timeout parameter
-        timer = threading.Timer(limits.office_timeout, _watchdog)
-        timer.daemon = True
-        timer.start()
+    # Run COM automation in a killable subprocess under _OFFICE_LOCK so hung Office calls can be terminated
+    with tempfile.TemporaryDirectory() as tmp_dir, _OFFICE_LOCK:
+        pid_file = os.path.join(tmp_dir, 'office.pid')
+        proc = subprocess.Popen(
+            [sys.executable, '-c', _COM_WORKER_SCRIPT, abs_src, kind, abs_pdf, pid_file],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         try:
-            if kind in ('doc', 'docx'):
-                # Launch an isolated invisible Word instance with alerts suppressed
-                app = win32com.client.DispatchEx('Word.Application')
-                app.Visible = False
-                app.DisplayAlerts = 0
+            _, stderr = proc.communicate(timeout=limits.office_timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            if os.path.exists(pid_file):
                 try:
-                    # Disable macros for untrusted input documents
-                    app.AutomationSecurity = 3  # msoAutomationSecurityForceDisable
+                    with open(pid_file, 'r', encoding='ascii') as f:
+                        _terminate_pid(int(f.read().strip()))
                 except Exception:
                     pass
-                doc = app.Documents.Open(
-                    abs_src,
-                    ConfirmConversions=False,
-                    ReadOnly=True,
-                    AddToRecentFiles=False,
-                    NoEncodingDialog=True,
-                    OpenAndRepair=False,
-                )
-                if timed_out.is_set():
-                    raise IngestError('Word conversion timed out.')
-                # 17 = wdExportFormatPDF
-                doc.ExportAsFixedFormat(abs_pdf, 17)  # wdExportFormatPDF
-            elif kind in ('ppt', 'pptx'):
-                # Launch an isolated PowerPoint instance and open the deck windowless
-                app = win32com.client.DispatchEx('PowerPoint.Application')
-                try:
-                    # Disable macros for untrusted input presentations
-                    app.AutomationSecurity = 3
-                except Exception:
-                    pass
-                doc = app.Presentations.Open(abs_src, ReadOnly=True, Untitled=True, WithWindow=False)
-                if timed_out.is_set():
-                    raise IngestError('PowerPoint conversion timed out.')
-                # 32 = ppSaveAsPDF
-                doc.SaveAs(abs_pdf, 32)  # ppSaveAsPDF
-            else:
-                raise RuntimeError(f'Unsupported COM kind: {kind}')
-        finally:
-            # Always cancel the timer, close the document/app, and uninitialize COM
-            timer.cancel()
-            try:
-                if doc is not None:
-                    doc.Close(SaveChanges=False) if kind in ('doc', 'docx') else doc.Close()
-            except Exception:
-                pass
-            try:
-                if app is not None:
-                    app.Quit()
-            except Exception:
-                pass
-            pythoncom.CoUninitialize()
+            raise IngestError(
+                f'MS Office COM timed out after {limits.office_timeout:.0f}s converting "{os.path.basename(src_path)}".'
+            )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f'MS Office COM failed (exit {proc.returncode}): {stderr.decode("utf-8", "ignore")[:200]}'
+            )
 
     if not os.path.exists(abs_pdf):
         raise RuntimeError('Microsoft Office did not produce a PDF.')
@@ -231,7 +277,10 @@ def _render_docx_fallback(
 
     Exists as a zero-dependency fallback when neither LibreOffice nor MS Office is available.
     """
-    doc = DocxDocument(src_path)
+    try:
+        doc = DocxDocument(src_path)
+    except Exception as e:
+        raise IngestError(f'Could not open Word document "{source_name}": {e}') from e
     W, H = 1654, 2339  # A4 @ 200 DPI
     margin = 72
     avail_w = W - 2 * margin
@@ -399,7 +448,9 @@ def _render_pptx_shape(shape, canvas: Image.Image, draw: ImageDraw.ImageDraw, sx
                     im = im.convert('RGB')
             finally:
                 Image.MAX_IMAGE_PIXELS = old_max
-            im = im.resize((w, h), Image.Resampling.LANCZOS)
+            rw = max(1, min(w, canvas.width, limits.max_image_side))
+            rh = max(1, min(h, canvas.height, limits.max_image_side))
+            im = im.resize((rw, rh), Image.Resampling.LANCZOS)
             canvas.paste(im, (x, y))
         except Exception:
             pass
@@ -458,7 +509,10 @@ def _render_pptx_fallback(
 
     Exists as a fallback when neither LibreOffice nor PowerPoint COM is available.
     """
-    prs = Presentation(src_path)
+    try:
+        prs = Presentation(src_path)
+    except Exception as e:
+        raise IngestError(f'Could not open PowerPoint presentation "{source_name}": {e}') from e
     n_slides = len(prs.slides)
     if n_slides == 0:
         raise IngestError(f'Presentation "{source_name}" has 0 slides.')

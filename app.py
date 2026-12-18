@@ -1,6 +1,6 @@
 """Seller Product Upload Tool - runs on the seller's own computer, no AI account needed."""
 # Standard-library utilities for hashing confirmation keys, JSON persistence, paths, regex parsing, and running uploader.py.
-import hashlib, json, os, re, subprocess, sys
+import contextlib, hashlib, json, os, re, subprocess, sys, tempfile, time
 # Tabular display and editable review grids.
 import pandas as pd
 # Streamlit web UI framework.
@@ -10,8 +10,54 @@ import streamlit as st
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, 'work')
 ROOMS = os.path.join(HERE, 'rooms')
-# Load the HinchMart category/subcategory/brand hierarchy once at startup.
-TREE = json.load(open(os.path.join(HERE, 'catalog_tree.json'), encoding='utf8'))
+# Load the HinchMart category/subcategory/brand hierarchy, preferring live CustomerBackend brands.
+import customer_backend
+
+_STATIC_TREE_PATH = os.path.join(HERE, 'catalog_tree.json')
+
+
+def _merge_live_brands_into_tree(base_tree: dict, brands: list[dict]) -> dict:
+    """Replace static brand maps in base_tree with live brands from /api/brands by subcategoryId."""
+    merged = json.loads(json.dumps(base_tree))
+    sub_id_to_brands: dict[str, dict[str, str]] = {}
+    for brand in brands or []:
+        bid = brand.get('brandId') or brand.get('id')
+        bname = (brand.get('name') or '').strip()
+        sub_id = brand.get('subcategoryId')
+        if not bid or not bname or sub_id is None:
+            continue
+        sub_id_to_brands.setdefault(str(sub_id), {})[bname] = str(bid)
+
+    for cat_data in merged.values():
+        for sub_data in (cat_data.get('subs') or {}).values():
+            sid = str(sub_data.get('id') or '')
+            if sid in sub_id_to_brands:
+                sub_data['brands'] = sub_id_to_brands[sid]
+    return merged
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_catalog_tree() -> dict:
+    """Load category/subcategory/brand tree from CustomerBackend API with catalog_tree.json fallback."""
+    with open(_STATIC_TREE_PATH, encoding='utf8') as f:
+        static_tree = json.load(f)
+    api_base = (os.environ.get('HINCHMART_API_BASE_URL') or os.environ.get('CUSTOMER_BACKEND_URL') or '').strip()
+    if not api_base:
+        return static_tree
+    try:
+        client = customer_backend.CustomerBackendClient(base_url=api_base)
+        live_tree = client.fetch_catalog_tree(active_only=True)
+        if live_tree:
+            return live_tree
+        live_brands = client.fetch_brands(active=True)
+        if live_brands:
+            return _merge_live_brands_into_tree(static_tree, live_brands)
+    except Exception:
+        pass
+    return static_tree
+
+
+TREE = load_catalog_tree()
 
 # Must be the first Streamlit call so page title, icon, and wide layout take effect.
 st.set_page_config(page_title='Prodexa — Seller Automation', page_icon='💠', layout='wide')
@@ -24,6 +70,106 @@ ss.setdefault('products', [])
 ss.setdefault('notes', [])
 ss.setdefault('out_dir', None)
 
+_WORKFLOW_STATE_KEYS = (
+    'products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'fetched_url',
+    'read_done', 'pl_review', 'pl_entries', 'pl_report', 'ai_problems',
+    'ingest_err', 'url_err', 'read_error', 'used_reader', 'table_v',
+    'upload_done', 'f_brand_name', 'f_product_name', 'f_cat', 'f_sub',
+    'f_brand_pick', 'ai_models_cache', 'gallery_page_pics', 'gallery_page_preview',
+)
+_WORKFLOW_KEY_PREFIXES = ('ai_key_', 'image_crop_', 'confirm_unattributed_prices_')
+
+
+def _clear_seller_workflow_state(include_auth: bool = False) -> None:
+    """Clear seller workflow keys (and optionally auth keys) from st.session_state."""
+    for k in _WORKFLOW_STATE_KEYS:
+        ss.pop(k, None)
+    for k in [k for k in list(ss.keys()) if str(k).startswith(_WORKFLOW_KEY_PREFIXES)]:
+        ss.pop(k, None)
+    if include_auth:
+        for k in ('seller_session', '_mem_pw', 'login_password', 'login_email'):
+            ss.pop(k, None)
+
+
+def _atomic_json_dump(path: str, data) -> None:
+    """Write JSON atomically via a temp file in the same directory and os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            dir=parent,
+            prefix='.tmp_',
+            suffix='.json',
+            delete=False,
+            encoding='utf8',
+        ) as f:
+            tmp_path = f.name
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+class _UploadLockError(RuntimeError):
+    """Raised when another upload is already active for the same seller."""
+
+
+@contextlib.contextmanager
+def _seller_upload_lock(seller_work_dir: str, stale_seconds: int = 3600):
+    """Acquire an exclusive per-seller .upload.lock file in seller_work_dir."""
+    os.makedirs(seller_work_dir, exist_ok=True)
+    lock_path = os.path.join(seller_work_dir, '.upload.lock')
+    fd = None
+    for attempt in range(2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            if attempt == 0:
+                try:
+                    if time.time() - os.path.getmtime(lock_path) > stale_seconds:
+                        os.remove(lock_path)
+                        continue
+                except OSError:
+                    pass
+            raise _UploadLockError(
+                'Another upload is already in progress for this seller. Please wait for it to finish.'
+            )
+    try:
+        try:
+            os.write(fd, f'{os.getpid()}\n'.encode('ascii'))
+        finally:
+            os.close(fd)
+        yield
+    finally:
+        try:
+            os.remove(lock_path)
+        except OSError:
+            pass
+
+
+def _paginate_items(items: list, page_size: int, label: str, key: str) -> list:
+    """Slice items to at most page_size per page, showing a page selector when len > page_size."""
+    total = len(items)
+    if total <= page_size:
+        return items
+    total_pages = (total + page_size - 1) // page_size
+    page = int(st.number_input(
+        f'{label} (1–{total_pages}, {total} products)',
+        min_value=1, max_value=total_pages, value=1, step=1, key=key,
+    ))
+    start = (page - 1) * page_size
+    return items[start:start + page_size]
+
 # Import seller authentication module for portal login and encrypted session management.
 import seller_auth
 
@@ -35,7 +181,7 @@ if sess is None or seller_auth.is_session_expired(sess):
     if sess is not None:
         # Inform the user when an existing session timed out and clear the stale object.
         st.warning('Your HinchMart seller session has expired. Please sign in again.')
-        ss.pop('seller_session', None)
+        _clear_seller_workflow_state(include_auth=True)
     # Center the login card on wide screens using flanking spacer columns.
     _, login_col, _ = st.columns([1, 1.15, 1])
     with login_col:
@@ -69,11 +215,10 @@ if sess is None or seller_auth.is_session_expired(sess):
                     # Authenticate against HinchMart and store encrypted session state under WORK.
                     with st.spinner('Authenticating with HinchMart seller portal…'):
                         ss.seller_session = seller_auth.authenticate_seller(login_email, login_password, work_root=WORK)
-                    # Keep password in memory only for the subprocess uploader fallback if session cookies expire mid-run.
-                    ss['_mem_pw'] = login_password
-                    # Reset any prior seller's catalogue/job state on fresh login.
-                    for k in ('products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'fetched_url', 'read_done', 'pl_review', 'pl_report'):
-                        ss.pop(k, None)
+                    # Clear raw password and any prior workflow state immediately after authentication.
+                    _clear_seller_workflow_state(include_auth=False)
+                    ss.pop('_mem_pw', None)
+                    ss.pop('login_password', None)
                     st.rerun()
                 except seller_auth.AuthError as e:
                     # Surface credential or portal auth failures inline without crashing.
@@ -106,8 +251,7 @@ with st.sidebar:
     if st.button('Sign Out', width='stretch'):
         # Revoke local encrypted session and wipe all sensitive/workflow state before rerunning.
         seller_auth.logout_seller(sess)
-        for k in ('seller_session', '_mem_pw', 'login_password', 'login_email', 'products', 'notes', 'out_dir', 'job', 'det', 'det_key', 'fetched_url', 'read_done', 'pl_review', 'pl_report'):
-            ss.pop(k, None)
+        _clear_seller_workflow_state(include_auth=True)
         st.rerun()
     # Render the 7-stage progress checklist reflecting current session state.
     ui_glass.render_stepper([
@@ -391,17 +535,21 @@ if st.button('Read the catalogue', type='primary', disabled=not chosen):
         # Run the deterministic PDF-only extractor when explicitly selected on a single-PDF job.
         import pdf_to_products as ptp
         pdf_path = os.path.join(out_dir, job.single_pdf_path)
-        fprods, fnotes = ptp.convert(
-            pdf_path, out_dir, brand=brand_name, product_name=product_name, stock=int(default_stock),
-            progress=lambda i, n: bar.progress(i / n, text=f'Fast reader: page {i} of {n}…'))
-        prods = fprods
-        notes.extend(fnotes)
-        used = 'fast reader'
-        # Attach default price and source provenance to each extracted product.
-        for p in prods:
-            p['price'] = default_price or None
-            p['source_file'] = job.pages[0].source_file if job.pages else os.path.basename(pdf_path)
-            p['source_ref'] = f"Page {p.get('source_page', '')}"
+        try:
+            fprods, fnotes = ptp.convert(
+                pdf_path, out_dir, brand=brand_name, product_name=product_name, stock=int(default_stock),
+                progress=lambda i, n: bar.progress(i / n, text=f'Fast reader: page {i} of {n}…'))
+            prods = fprods
+            notes.extend(fnotes)
+            used = 'fast reader'
+            # Attach default price and source provenance to each extracted product.
+            for p in prods:
+                p['price'] = default_price or None
+                p['source_file'] = job.pages[0].source_file if job.pages else os.path.basename(pdf_path)
+                p['source_ref'] = f"Page {p.get('source_page', '')}"
+        except Exception as exc:
+            bar.empty()
+            read_error = f'Fast Reader failed: {exc}'
     elif reader_choice == 'fast':
         # Reject Fast Reader on multi-file or non-PDF jobs rather than silently failing.
         read_error = 'Fast Reader only supports single-product-per-page PDFs. Select Smart AI Reader (Default) for this input.'
@@ -436,12 +584,16 @@ if st.button('Read the catalogue', type='primary', disabled=not chosen):
         if missing_price_prods:
             import web_price
             bar.progress(0.92, text=f'Auto-fetching web prices for {len(missing_price_prods)} product(s)…')
-            web_price.lookup_all(
-                prods, query_name=product_name, market=True,
-                cache_path=os.path.join(out_dir, 'web_cache.json'),
-            )
+            try:
+                web_price.lookup_all(
+                    prods, query_name=product_name, market=True,
+                    cache_path=os.path.join(out_dir, 'web_cache.json'),
+                )
+            except Exception as exc:
+                bar.empty()
+                st.error(f'Web price lookup failed: {exc}')
         # Persist extracted products to products.json so downstream steps and uploader.py can read them.
-        json.dump(prods, open(os.path.join(out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+        _atomic_json_dump(os.path.join(out_dir, 'products.json'), prods)
     ss.products, ss.notes, ss.out_dir, ss.used_reader = prods, notes, out_dir, used
     ss.read_error = read_error
     ss.read_done = True
@@ -584,7 +736,7 @@ if ss.products:
                 for pr, (_, rr) in zip(rev['proposals'], edited_rev.iterrows()):
                     pr['confirm'] = bool(rr['confirm'])
                 rep = price_list.apply_confirmed_proposals(ss.products, rev['proposals'])
-                json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
                 ss['pl_report'] = {
                     'matched': rep['matched'],
                     'skipped_existing': rep.get('skipped_existing', []),
@@ -636,16 +788,20 @@ if ss.products:
         if st.button('Search the web for missing prices'):
             import web_price
             bar = st.progress(0.0, text='Searching…')
-            # Query web sources with disk caching under out_dir/web_cache.json.
-            todo_n = web_price.lookup_all(
-                ss.products, query_name=product_name, market=use_market,
-                cache_path=os.path.join(ss.out_dir, 'web_cache.json'),
-                progress=lambda i, n, sku: bar.progress(i / n, text=f'Searching the web for {sku} ({i} of {n}) - about 10 seconds each'))
-            json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
-            bar.empty(); ss.table_v = ss.get('table_v', 0) + 1
-            if not todo_n:
-                st.info('Every product already has a price from the PDF or the price list.')
-            st.rerun()
+            try:
+                # Query web sources with disk caching under out_dir/web_cache.json.
+                todo_n = web_price.lookup_all(
+                    ss.products, query_name=product_name, market=use_market,
+                    cache_path=os.path.join(ss.out_dir, 'web_cache.json'),
+                    progress=lambda i, n, sku: bar.progress(i / n, text=f'Searching the web for {sku} ({i} of {n}) - about 10 seconds each'))
+                _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
+                bar.empty(); ss.table_v = ss.get('table_v', 0) + 1
+                if not todo_n:
+                    st.info('Every product already has a price from the PDF or the price list.')
+                st.rerun()
+            except Exception as exc:
+                bar.empty()
+                st.error(f'Web price lookup failed: {exc}')
         found = [p for p in ss.products if (p.get('web') or {}).get('price')]
         if any('web' in p for p in ss.products):
             import web_price
@@ -685,7 +841,7 @@ if ss.products:
                         pr['confirm'] = bool(wr['confirm'])
                         pr['proposed_price'] = None if pd.isna(wr['proposed_price']) else float(wr['proposed_price'])
                     n_set = web_price.apply_confirmed_web_proposals(ss.products, web_props)
-                    json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                    _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
                     ss.table_v = ss.get('table_v', 0) + 1
                     st.success(f'{n_set} confirmed web prices applied.')
                     st.rerun()
@@ -702,7 +858,7 @@ if ss.products:
                     ss.products, ss.out_dir, ai_provider_name(), base_url=ai_base,
                     key=ai_key, model=ai_model or None, host=ai_host,
                     on_progress=lambda i, n, sku: bar.progress(i / n, text=f'AI is looking at {sku} ({i} of {n})…'))
-                json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
                 ss.ai_problems = probs
                 ss.table_v += 1
                 bar.empty()
@@ -731,7 +887,7 @@ if ss.products:
             p['stock'] = int(r['stock']) if not pd.isna(r['stock']) else 100
             p['features'] = [f.strip() for f in str(r['features']).split(';') if f.strip()]
             p['description'] = str(r['description']).strip()
-        json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+        _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
 
     # Interactive gallery and per-SKU crop / background-removal editor.
     with st.expander('Product pictures'):
@@ -739,7 +895,7 @@ if ss.products:
         from PIL import Image
 
         cols = st.columns(6)
-        for i, p in enumerate(ss.products):
+        for i, p in enumerate(_paginate_items(ss.products, 18, 'Gallery page', 'gallery_page_pics')):
             # Backfill original image backup on first view so edits are always reversible.
             imt.ensure_original(ss.out_dir, p)
             ip = imt.active_image_path(ss.out_dir, p)
@@ -793,7 +949,7 @@ if ss.products:
                         edited = imt.edited_image_path(ss.out_dir, p, 'crop')
                         cropped.save(edited)
                         imt.set_active_image(ss.out_dir, p, edited)
-                        json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                        _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
                         st.success('Crop applied.')
                         st.rerun()
                     except Exception as e:
@@ -810,7 +966,7 @@ if ss.products:
                             edited = imt.edited_image_path(ss.out_dir, p, 'nobg')
                             result.save(edited)
                             imt.set_active_image(ss.out_dir, p, edited)
-                            json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                            _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
                             st.success('Background removed and saved as a transparent PNG.')
                             st.rerun()
                     except Exception as e:
@@ -822,7 +978,7 @@ if ss.products:
                     st.rerun()
                 if b4.button('Restore original', key=f'restore_{editor_key}', use_container_width=True):
                     if imt.restore_original(ss.out_dir, p):
-                        json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
+                        _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
                         st.success('Original image restored.')
                         st.rerun()
 
@@ -838,14 +994,17 @@ if ss.products:
         # Flush any pending table edits before rendering spec/room images.
         apply_edits()
         import make_images as mi
-        mi.add_extra_images(ss.products, ss.out_dir, rooms_dir=ROOMS, info=want_info, room=want_room)
-        json.dump(ss.products, open(os.path.join(ss.out_dir, 'products.json'), 'w', encoding='utf8'), indent=2)
-        st.success('Done.')
+        try:
+            mi.add_extra_images(ss.products, ss.out_dir, rooms_dir=ROOMS, info=want_info, room=want_room)
+            _atomic_json_dump(os.path.join(ss.out_dir, 'products.json'), ss.products)
+            st.success('Done.')
+        except Exception as exc:
+            st.error(f'Could not create extra images: {exc}')
     shown = [p for p in ss.products if p.get('images')]
     if shown:
         # Render side-by-side previews of each product's primary and generated images.
         st.subheader('Processed Images Preview (Removed Background & With Description)')
-        for p in shown:
+        for p in _paginate_items(shown, 18, 'Preview page', 'gallery_page_preview'):
             st.markdown(f"**{p['sku']}** · {p.get('title', '')}")
             imgs = [im for im in (p.get('images') or []) if os.path.isfile(os.path.join(ss.out_dir, im))]
             if imgs:
@@ -916,40 +1075,89 @@ if ss.products:
             st.error('Real upload blocked until you confirm prices without a recorded source: ' +
                      '; '.join(missing_codes[:20]))
             st.stop()
-        # Verify out_dir belongs to the signed-in seller and decrypt Playwright storage_state to a temp file.
+        # Verify out_dir belongs to the signed-in seller.
         seller_auth.validate_seller_path(WORK, sess.seller_id, ss.out_dir)
-        tmp_auth = seller_auth.decrypt_storage_state_to_temp(sess)
+        use_api_upload = bool(
+            getattr(sess, 'jwt_token', None)
+            or os.environ.get('HINCHMART_API_BASE_URL')
+            or os.environ.get('CUSTOMER_BACKEND_URL')
+        )
         try:
-            # Pass credentials and UTF-8 encoding to the headless uploader subprocess.
-            env = dict(os.environ, SELLER_EMAIL=sess.email, SELLER_PASSWORD=ss.get('_mem_pw', ''), PYTHONIOENCODING='utf-8')
-            cmd = [sys.executable, os.path.join(HERE, 'uploader.py'), ss.out_dir, '--auth-file', tmp_auth, '--headless']
-            if mode.startswith('Create'):
-                cmd.append('--live')
-                if confirm_prices:
-                    cmd.append('--confirm-prices')
-            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8')
-            bar, box, results = st.progress(0.0, text='Starting browser…'), st.empty(), []
-            # Stream RESULT| and FATAL| lines from uploader.py to update the progress bar and live table.
-            for line in proc.stdout:
-                line = line.strip()
-                if line.startswith('RESULT|'):
-                    _, i, n, sku, status = line.split('|', 4)
-                    results.append({'SKU': sku, 'Status': status})
-                    bar.progress(int(i) / int(n), text=f'{i} of {n}')
-                    box.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
-                elif line.startswith('FATAL|'):
-                    st.error(line[6:])
-            proc.wait()
-            bar.empty()
-        finally:
-            # Always remove the temporary decrypted auth file even if the subprocess fails.
-            if os.path.exists(tmp_auth):
+            with _seller_upload_lock(SELLER_WORK):
+                tmp_auth = None
+                if not use_api_upload or (sess.enc_state_path and os.path.exists(sess.enc_state_path)):
+                    if sess.enc_state_path:
+                        tmp_auth = seller_auth.decrypt_storage_state_to_temp(sess)
                 try:
-                    os.remove(tmp_auth)
-                except OSError:
-                    pass
+                    env = dict(os.environ, SELLER_EMAIL=sess.email, PYTHONIOENCODING='utf-8')
+                    env.pop('SELLER_PASSWORD', None)
+                    env.pop('HINCHMART_SELLER_JWT', None)
+                    cmd = [sys.executable, os.path.join(HERE, 'uploader.py'), ss.out_dir, '--headless']
+                    if tmp_auth:
+                        cmd.extend(['--auth-file', tmp_auth])
+                    if use_api_upload:
+                        cmd.append('--use-api')
+                    jwt_token = getattr(sess, 'jwt_token', None) or ''
+                    if jwt_token:
+                        cmd.append('--jwt-stdin')
+                    if mode.startswith('Create'):
+                        cmd.append('--live')
+                        if confirm_prices:
+                            cmd.append('--confirm-prices')
+                    proc = subprocess.Popen(
+                        cmd,
+                        env=env,
+                        stdin=subprocess.PIPE if jwt_token else None,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding='utf-8',
+                    )
+                    start_msg = 'Uploading via HinchMart API…' if use_api_upload else 'Starting browser…'
+                    bar, box, results = st.progress(0.0, text=start_msg), st.empty(), []
+                    fatal_emitted = False
+                    try:
+                        if jwt_token and proc.stdin is not None:
+                            proc.stdin.write(jwt_token + '\n')
+                            proc.stdin.close()
+                        # Stream RESULT| and FATAL| lines from uploader.py to update the progress bar and live table.
+                        if proc.stdout is not None:
+                            for line in proc.stdout:
+                                line = line.strip()
+                                if line.startswith('RESULT|'):
+                                    _, i, n, sku, status = line.split('|', 4)
+                                    results.append({'SKU': sku, 'Status': status})
+                                    bar.progress(int(i) / int(n), text=f'{i} of {n}')
+                                    box.dataframe(pd.DataFrame(results), use_container_width=True, hide_index=True)
+                                elif line.startswith('FATAL|'):
+                                    fatal_emitted = True
+                                    st.error(line[6:])
+                        proc.wait()
+                        if proc.returncode != 0 and not fatal_emitted:
+                            st.error(f'Uploader exited with status {proc.returncode}.')
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
+                        bar.empty()
+                finally:
+                    # Always remove the temporary decrypted auth file even if the subprocess fails.
+                    if tmp_auth and os.path.exists(tmp_auth):
+                        try:
+                            os.remove(tmp_auth)
+                        except OSError:
+                            pass
+        except _UploadLockError as exc:
+            st.error(str(exc))
+            st.stop()
         # Summarize upload outcomes and warn on uncertain submissions before any retry.
         counts = _uploader.count_upload_statuses(results)
+        if any('redirected to /login' in str(r.get('status', '')) or 'Seller session expired' in str(r.get('status', '')) for r in results):
+            st.error('Your HinchMart portal session expired. Click **Sign Out** in the sidebar and sign in again.')
         if counts['created']:
             st.success(
                 f"{counts['created']} product(s) created in the background. "

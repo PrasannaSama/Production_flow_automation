@@ -294,3 +294,21 @@ def test_page_budget_limit(tmp_path):
     limits = Limits(max_pages=2, table_rows_per_page=40)
     with pytest.raises(IngestError, match='page budget'):
         ingest.build_job([ingest.FileInput(name='many.csv', path=p)], str(tmp_path / 'work'), limits=limits)
+
+
+def test_corrupt_and_encrypted_pdf_raise_ingest_error(tmp_path):
+    import pymupdf as fitz
+    corrupt = str(tmp_path / 'corrupt.pdf')
+    with open(corrupt, 'wb') as f:
+        f.write(b'%PDF-1.4\nnot-a-valid-pdf-body')
+    with pytest.raises(IngestError):
+        ingest.build_job([ingest.FileInput(name='corrupt.pdf', path=corrupt)], str(tmp_path / 'w1'))
+
+    enc_pdf = str(tmp_path / 'encrypted.pdf')
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((50, 50), 'Secret')
+    doc.save(enc_pdf, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw='pw', owner_pw='owner')
+    doc.close()
+    with pytest.raises(IngestError, match='Encrypted'):
+        ingest.build_job([ingest.FileInput(name='encrypted.pdf', path=enc_pdf)], str(tmp_path / 'w2'))
