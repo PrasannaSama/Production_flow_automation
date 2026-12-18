@@ -463,3 +463,12 @@ def test_multisheet_xlsx_with_empty_sheet_does_not_abort(tmp_path):
     entries = price_list.extract_entries(str(xlsx_path))
     assert any(e.get('norm_code') == 'KS2311' and e.get('price') == 1250.0 for e in entries)
     assert any(e.get('extraction_error') and 'Blank' in str(e.get('source_location', '')) for e in entries)
+
+
+def test_allow_missing_price_permits_upload_when_explicitly_enabled():
+    product = _prod('ALPINE-AGM-3001', 'AGM-3001', price=None)
+    assert uploader.validate_upload_prices([product], allow_missing_price=False) == [
+        ('ALPINE-AGM-3001', 'missing price')
+    ]
+    assert uploader.validate_upload_prices([product], allow_missing_price=True) == []
+    assert uploader.validate_product_price(product, require_price_source=True, allow_missing_price=True) == (0.0, None)

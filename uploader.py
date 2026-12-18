@@ -8,7 +8,7 @@ import customer_backend
 BASE = os.environ.get('HINCHMART_PORTAL_URL', 'https://hinchmart-seller-updated.vercel.app')
 
 
-def validate_product_price(p, require_price_source=False, confirm_prices=False):
+def validate_product_price(p, require_price_source=False, confirm_prices=False, allow_missing_price=False):
     """Return (valid_float_or_None, error_reason_or_None) for a single product."""
     price_source = str(p.get('price_source') or '').lower()
     if p.get('price_needs_confirmation') or p.get('price_confirmed') is False:
@@ -17,6 +17,8 @@ def validate_product_price(p, require_price_source=False, confirm_prices=False):
         return None, 'unconfirmed price-list price'
     raw = p.get('price')
     if raw is None or raw == '' or isinstance(raw, bool):
+        if (raw is None or raw == '') and allow_missing_price:
+            return 0.0, None
         return None, 'missing price' if raw is None or raw == '' else f'invalid price ({raw!r})'
     try:
         val = float(raw)
@@ -29,7 +31,7 @@ def validate_product_price(p, require_price_source=False, confirm_prices=False):
     return val, None
 
 
-def validate_upload_prices(products, require_price_source=False, confirm_prices=False):
+def validate_upload_prices(products, require_price_source=False, confirm_prices=False, allow_missing_price=False):
     """Return list of (sku, reason) for included products with missing/invalid/unconfirmed prices."""
     blocked = []
     for p in products:
@@ -37,6 +39,7 @@ def validate_upload_prices(products, require_price_source=False, confirm_prices=
             continue
         _, err = validate_product_price(
             p, require_price_source=require_price_source, confirm_prices=confirm_prices,
+            allow_missing_price=allow_missing_price,
         )
         if err:
             blocked.append((p.get('sku', 'UNKNOWN'), err))
@@ -61,11 +64,12 @@ def _product_code(product):
             or product.get('model') or product.get('sku', 'UNKNOWN'))
 
 
-def format_upload_price_errors(products, require_price_source=False, confirm_prices=False):
+def format_upload_price_errors(products, require_price_source=False, confirm_prices=False, allow_missing_price=False):
     """Include the catalogue product code in user-facing upload-block messages."""
     blocked_skus = {
         sku: reason for sku, reason in validate_upload_prices(
             products, require_price_source=require_price_source, confirm_prices=confirm_prices,
+            allow_missing_price=allow_missing_price,
         )
     }
     return [
@@ -234,7 +238,7 @@ def _wait_for_product_creation(page, error_screenshot, timeout=15000):
     return 'CREATED'
 
 
-def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_prices=False):
+def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_prices=False, allow_missing_price=False):
     """Populate the HinchMart Add Product form for one product, screenshot it, and optionally submit."""
     cat = p.get('catalog') or {}
     if not (cat.get('category') and cat.get('subcategory') and cat.get('brand')):
@@ -281,6 +285,7 @@ def _fill_product(page, p, base_dir, default_price, dry_run, shots_dir, confirm_
     # Re-validate price right before filling the form so unconfirmed prices can never be submitted.
     price, err = validate_product_price(
         p, require_price_source=not dry_run, confirm_prices=confirm_prices,
+        allow_missing_price=allow_missing_price,
     )
     if err:
         raise ValueError(f'Blocked upload for {p.get("sku", "UNKNOWN")}: {err}')
@@ -438,14 +443,17 @@ def upload_products_api(
     client=None,
     jwt_token=None,
     api_base_url=None,
+    allow_missing_price=False,
 ):
     """Upload products directly via CustomerBackend REST API without opening a browser."""
     blocked = validate_upload_prices(
         products, require_price_source=not dry_run, confirm_prices=confirm_prices,
+        allow_missing_price=allow_missing_price,
     )
     if blocked:
         details = '; '.join(format_upload_price_errors(
             products, require_price_source=not dry_run, confirm_prices=confirm_prices,
+            allow_missing_price=allow_missing_price,
         )[:10])
         raise ValueError(f'Upload blocked due to invalid/missing/unconfirmed prices: {details}')
 
@@ -472,6 +480,7 @@ def upload_products_api(
 
                 price, err = validate_product_price(
                     p, require_price_source=not dry_run, confirm_prices=confirm_prices,
+                    allow_missing_price=allow_missing_price,
                 )
                 if err:
                     raise ValueError(f'Blocked upload for {p.get("sku", "UNKNOWN")}: {err}')
@@ -525,7 +534,7 @@ def upload_products_api(
 
 def upload_products(products, email, password, out_dir='.', dry_run=True, headless=True,
                     default_price=None, on_progress=None, confirm_prices=False, auth_file=None,
-                    use_api=None, client=None, jwt_token=None, api_base_url=None):
+                    use_api=None, client=None, jwt_token=None, api_base_url=None, allow_missing_price=False):
     """Returns a list of {'sku','title','status'}. Prefers CustomerBackend REST API when configured."""
     api_configured = bool(
         client is not None
@@ -547,14 +556,17 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
             client=client,
             jwt_token=jwt_token,
             api_base_url=api_base_url,
+            allow_missing_price=allow_missing_price,
         )
     # Fail fast before launching Playwright if any included product lacks a valid/confirmed price.
     blocked = validate_upload_prices(
         products, require_price_source=not dry_run, confirm_prices=confirm_prices,
+        allow_missing_price=allow_missing_price,
     )
     if blocked:
         details = '; '.join(format_upload_price_errors(
             products, require_price_source=not dry_run, confirm_prices=confirm_prices,
+            allow_missing_price=allow_missing_price,
         )[:10])
         raise ValueError(f'Upload blocked due to invalid/missing/unconfirmed prices: {details}')
     results = []
@@ -587,10 +599,13 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                                     pw, browser, headless, auth_file, email, password,
                                 )
                                 page = ctx.new_page()
+                            fill_kw = {'confirm_prices': confirm_prices}
+                            if allow_missing_price:
+                                fill_kw['allow_missing_price'] = True
                             try:
                                 status = _fill_product(
                                     page, p, out_dir, default_price, dry_run, shots_dir,
-                                    confirm_prices=confirm_prices,
+                                    **fill_kw,
                                 )
                             except RuntimeError as e:
                                 # If the session expired mid-batch, re-authenticate once and retry this product.
@@ -598,7 +613,7 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                                     _login(page, ctx, email, password, auth_file)
                                     status = _fill_product(
                                         page, p, out_dir, default_price, dry_run, shots_dir,
-                                        confirm_prices=confirm_prices,
+                                        **fill_kw,
                                     )
                                 else:
                                     raise
@@ -647,6 +662,8 @@ if __name__ == '__main__':
     ap.add_argument('--auth-file', default=None, help='isolated seller storage_state JSON path')
     ap.add_argument('--use-api', action='store_true', help='force CustomerBackend REST API upload')
     ap.add_argument('--jwt-stdin', action='store_true', help='read HinchMart seller JWT from stdin')
+    ap.add_argument('--allow-missing-price', action='store_true',
+                    help='allow publishing products without a price (admin sets price manually)')
     a = ap.parse_args()
     email = os.environ.get('SELLER_EMAIL', '')
     password = os.environ.get('SELLER_PASSWORD', '')
@@ -660,6 +677,7 @@ if __name__ == '__main__':
         upload_products(prods, email, password, a.out_dir, dry_run=not a.live, headless=a.headless,
                         default_price=a.default_price, on_progress=prog,
                         confirm_prices=a.confirm_prices, auth_file=a.auth_file,
-                        use_api=True if a.use_api else None, jwt_token=jwt_token or None)
+                        use_api=True if a.use_api else None, jwt_token=jwt_token or None,
+                        allow_missing_price=a.allow_missing_price)
     except Exception as e:
         print('FATAL|' + str(e), flush=True); sys.exit(1)

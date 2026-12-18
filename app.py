@@ -1278,10 +1278,19 @@ elif ss.nav_page == 'Add Products':
             with st.container(border=True, key='upload_portal_card'):
                 st.subheader('Upload to Seller Portal')
                 review_products = [dict(p) for p in ss.products]
-                blocked_prices = _uploader.validate_upload_prices(review_products)
+                allow_missing_price = st.checkbox(
+                    'Allow publishing without price (Admin will add price manually in HinchMart)',
+                    value=False,
+                    key='allow_missing_price_upload',
+                )
+                blocked_prices = _uploader.validate_upload_prices(
+                    review_products, allow_missing_price=allow_missing_price,
+                )
                 if blocked_prices:
                     st.error('Upload blocked — every included product needs a valid price (> ₹0): ' +
-                             '; '.join(_uploader.format_upload_price_errors(ss.products)[:20]))
+                             '; '.join(_uploader.format_upload_price_errors(
+                                 ss.products, allow_missing_price=allow_missing_price,
+                             )[:20]))
                 st.write('**First do a test run.** It fills the form and takes a screenshot, but creates nothing.')
                 mode = st.radio('Mode', ['Test run (nothing is created)', 'Create products for real'], horizontal=True)
                 ok = st.checkbox('I checked the test screenshots') if mode.startswith('Create') else True
@@ -1313,9 +1322,13 @@ elif ss.nav_page == 'Add Products':
                 ):
                     ss['upload_done'] = False
                     run_t0 = time.time()
-                    blocked_after = _uploader.validate_upload_prices(ss.products)
+                    blocked_after = _uploader.validate_upload_prices(
+                        ss.products, allow_missing_price=allow_missing_price,
+                    )
                     if blocked_after:
-                        st.error('Upload blocked: ' + '; '.join(_uploader.format_upload_price_errors(ss.products)[:20]))
+                        st.error('Upload blocked: ' + '; '.join(_uploader.format_upload_price_errors(
+                            ss.products, allow_missing_price=allow_missing_price,
+                        )[:20]))
                         st.stop()
                     missing_sources_after = _uploader.products_missing_price_source(ss.products)
                     if mode.startswith('Create') and missing_sources_after and not confirm_prices:
@@ -1350,6 +1363,8 @@ elif ss.nav_page == 'Add Products':
                                     cmd.append('--live')
                                     if confirm_prices:
                                         cmd.append('--confirm-prices')
+                                if allow_missing_price:
+                                    cmd.append('--allow-missing-price')
                                 proc = subprocess.Popen(
                                     cmd,
                                     env=env,
