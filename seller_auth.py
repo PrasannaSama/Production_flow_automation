@@ -5,14 +5,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import time
 import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
 from playwright.sync_api import sync_playwright
-
-import customer_backend
 
 BASE = os.environ.get('HINCHMART_PORTAL_URL', 'https://hinchmart-seller-updated.vercel.app')
 DEFAULT_SESSION_TTL = 12 * 3600  # 12 hours
@@ -42,6 +41,8 @@ class SellerSession:
     jwt_token: str | None = None
     api_seller_id: int | None = None
     jwt_expires_at: float | None = None
+    refresh_token: str | None = None
+    profile_dir: str | None = None
 
 
 def derive_seller_id(email: str) -> str:
@@ -121,30 +122,7 @@ def is_session_expired(session: SellerSession | None) -> bool:
     """Check whether a SellerSession is missing or past its expiration timestamp."""
     if session is None:
         return True
-    now = time.time()
-    if now >= session.expires_at:
-        return True
-    if session.jwt_token and customer_backend.is_jwt_expired(session.jwt_token):
-        return True
-    if session.jwt_expires_at is not None and now >= session.jwt_expires_at:
-        return True
-    return False
-
-
-def _extract_jwt_from_storage_state(state: dict) -> str | None:
-    """Best-effort extraction of a HinchMart JWT from Playwright storage_state localStorage."""
-    if not isinstance(state, dict):
-        return None
-    for origin in state.get('origins') or []:
-        for item in origin.get('localStorage') or []:
-            name = str(item.get('name') or '').lower()
-            val = str(item.get('value') or '').strip()
-            if not val:
-                continue
-            if name in ('token', 'accesstoken', 'access_token', 'hinchmart_token', 'jwt') and val.count('.') == 2:
-                if not customer_backend.is_jwt_expired(val):
-                    return val
-    return None
+    return time.time() >= session.expires_at
 
 
 def authenticate_seller(
@@ -155,55 +133,36 @@ def authenticate_seller(
     timeout_ms: int = 120000,
     _playwright_factory=None,
 ) -> SellerSession:
-    """Authenticate an existing HinchMart seller via CustomerBackend API (or Playwright fallback)."""
+    """Authenticate an existing HinchMart seller through the deployed seller portal link."""
     email_clean = (email or '').strip()
     if not email_clean or '@' not in email_clean or not password:
         raise AuthError('Please enter both your HinchMart seller email and password.')
 
     seller_id = derive_seller_id(email_clean)
 
-    # Prefer direct REST API JWT authentication whenever CustomerBackend URL is configured.
-    api_base = (os.environ.get('HINCHMART_API_BASE_URL') or os.environ.get('CUSTOMER_BACKEND_URL') or '').strip()
-    fb_api_key = os.environ.get('HINCHMART_FIREBASE_API_KEY', '').strip()
-    env_jwt = os.environ.get('HINCHMART_SELLER_JWT', '').strip()
-    if _playwright_factory is None and api_base:
-        try:
-            client = customer_backend.CustomerBackendClient(base_url=api_base, firebase_api_key=fb_api_key)
-            if env_jwt:
-                auth_res = client.set_access_token(env_jwt)
-                me = client.get_current_user()
-                auth_res.seller_id = me.get('sellerId')
-                auth_res.email = me.get('email') or email_clean
-                if str(me.get('role') or '').upper() == 'ADMIN' or auth_res.seller_id is None:
-                    raise AuthError('Account does not have an approved seller profile.')
-            else:
-                auth_res = client.authenticate_with_password(email_clean, password, firebase_api_key=fb_api_key or None)
-            now = time.time()
-            return SellerSession(
-                seller_id=seller_id,
-                email=auth_res.email or email_clean,
-                authenticated_at=now,
-                expires_at=min(now + ttl_seconds, auth_res.expires_at),
-                enc_state_path='',
-                key_bytes=b'',
-                jwt_token=auth_res.access_token,
-                api_seller_id=auth_res.seller_id,
-                jwt_expires_at=auth_res.expires_at,
-            )
-        except customer_backend.CustomerBackendError as exc:
-            raise AuthError(str(exc)) from exc
-
     # Allow tests to inject a mock Playwright factory instead of launching Chromium.
     pw_factory = _playwright_factory or sync_playwright
+    auth_dir = os.path.join(get_seller_root(work_root, seller_id), '.auth')
+    os.makedirs(auth_dir, exist_ok=True)
+    profile_dir = os.path.join(auth_dir, 'browser_profile')
 
     with pw_factory() as pw:
-        browser = pw.chromium.launch(headless=True)
-        ctx = browser.new_context()
-        page = ctx.new_page()
+        use_persistent = _playwright_factory is None and hasattr(pw.chromium, 'launch_persistent_context')
+        if use_persistent:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+            os.makedirs(profile_dir, exist_ok=True)
+            ctx = pw.chromium.launch_persistent_context(profile_dir, headless=True)
+            browser = None
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        else:
+            browser = pw.chromium.launch(headless=True)
+            ctx = browser.new_context()
+            page = ctx.new_page()
         try:
-            # Navigating to a protected seller route triggers the portal login flow if unauthenticated.
-            page.goto(f'{BASE}/seller/products/add', wait_until='domcontentloaded', timeout=timeout_ms)
+            # Open /login directly so Next.js client-side redirect timing cannot skip credential submission.
+            page.goto(f'{BASE}/login', wait_until='domcontentloaded', timeout=timeout_ms)
             if '/login' in page.url:
+                page.get_by_role('textbox', name='seller@example.com').wait_for(timeout=timeout_ms)
                 page.get_by_role('textbox', name='seller@example.com').fill(email_clean)
                 page.get_by_role('textbox', name='Enter your password').fill(password)
                 page.get_by_role('button', name='Sign In to Dashboard').click()
@@ -212,7 +171,7 @@ def authenticate_seller(
                 except Exception as e:
                     raise AuthError('Login failed or timed out. Check your email and password.') from e
                 try:
-                    # Wait briefly for post-login cookies/localStorage to settle before capturing state.
+                    # Wait briefly for post-login cookies/localStorage/IndexedDB to settle before verifying access.
                     page.wait_for_load_state('networkidle', timeout=10000)
                 except Exception:
                     pass
@@ -222,17 +181,43 @@ def authenticate_seller(
             if '/unauthorized' in page.url:
                 raise AuthError('Seller account is unauthorized or inactive.')
 
-            state = ctx.storage_state()
+            # Verify authenticated access to the seller product-creation page before persisting state.
+            if '/seller/products/add' not in page.url:
+                page.goto(f'{BASE}/seller/products/add', wait_until='domcontentloaded', timeout=timeout_ms)
+            try:
+                page.get_by_role('combobox').nth(0).wait_for(timeout=30000)
+            except Exception as e:
+                if '/login' in page.url:
+                    raise AuthError('Login failed: session redirected back to /login.') from e
+                if '/unauthorized' in page.url:
+                    raise AuthError('Seller account is unauthorized or inactive.') from e
+                raise AuthError('Login succeeded but seller product form did not load.') from e
+            if '/login' in page.url:
+                raise AuthError('Login failed: session redirected back to /login.')
+            if '/unauthorized' in page.url:
+                raise AuthError('Seller account is unauthorized or inactive.')
+
+            try:
+                state = ctx.storage_state(indexed_db=True)
+            except TypeError:
+                state = ctx.storage_state()
+            try:
+                ss_data = page.evaluate('() => Object.assign({}, window.sessionStorage)')
+                if isinstance(ss_data, dict) and ss_data:
+                    state['_session_storage'] = ss_data
+            except Exception:
+                pass
         except AuthError:
             raise
         except Exception as e:
             raise AuthError(f'Could not reach HinchMart seller portal: {e}') from e
         finally:
-            browser.close()
+            if browser is not None:
+                browser.close()
+            else:
+                ctx.close()
 
     # Store Fernet-encrypted storage_state inside seller's auth folder; keep key in memory only
-    auth_dir = os.path.join(get_seller_root(work_root, seller_id), '.auth')
-    os.makedirs(auth_dir, exist_ok=True)
     enc_path = os.path.join(auth_dir, 'state.enc')
     key = Fernet.generate_key()
     raw = json.dumps(state).encode('utf8')
@@ -240,14 +225,6 @@ def authenticate_seller(
         f.write(_encrypt_state(raw, key))
 
     now = time.time()
-    jwt_token = _extract_jwt_from_storage_state(state)
-    jwt_expires_at = None
-    if jwt_token:
-        try:
-            jwt_expires_at = float(customer_backend.decode_jwt_payload(jwt_token)['exp'])
-        except Exception:
-            jwt_expires_at = None
-
     return SellerSession(
         seller_id=seller_id,
         email=email_clean,
@@ -255,8 +232,7 @@ def authenticate_seller(
         expires_at=now + ttl_seconds,
         enc_state_path=enc_path,
         key_bytes=key,
-        jwt_token=jwt_token,
-        jwt_expires_at=jwt_expires_at,
+        profile_dir=profile_dir if os.path.isdir(profile_dir) else None,
     )
 
 
@@ -296,11 +272,16 @@ def temporary_storage_state(session: SellerSession):
 
 
 def logout_seller(session: SellerSession | None) -> None:
-    """Remove the seller's persisted encrypted session file on sign-out."""
+    """Remove the seller's persisted encrypted session and browser profile on sign-out."""
     if session is None:
         return
     try:
         if session.enc_state_path and os.path.exists(session.enc_state_path):
             os.remove(session.enc_state_path)
+    except OSError:
+        pass
+    try:
+        if getattr(session, 'profile_dir', None) and os.path.isdir(session.profile_dir):
+            shutil.rmtree(session.profile_dir, ignore_errors=True)
     except OSError:
         pass

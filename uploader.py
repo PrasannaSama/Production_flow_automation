@@ -3,8 +3,6 @@ import csv, hashlib, json, math, os, re, tempfile
 from datetime import datetime
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
-import customer_backend
-
 BASE = os.environ.get('HINCHMART_PORTAL_URL', 'https://hinchmart-seller-updated.vercel.app')
 
 
@@ -150,6 +148,12 @@ def _open(page, url, tries=3):
 def _login(page, ctx, email, password, auth_file):
     """Ensure the browser context is authenticated on HinchMart, signing in and saving state if needed."""
     _open(page, f'{BASE}/seller/products/add')
+    if '/login' not in page.url and hasattr(page, 'wait_for_url'):
+        # Wait briefly for Next.js client-side auth guards to redirect to /login if unauthenticated.
+        try:
+            page.wait_for_url(lambda url: '/login' in str(url), timeout=3500)
+        except Exception:
+            pass
     # Give client-side auth redirects a moment to settle before assuming we are logged out.
     if '/login' in page.url:
         try:
@@ -168,18 +172,36 @@ def _login(page, ctx, email, password, auth_file):
             page.wait_for_url(lambda url: '/login' not in url, timeout=90000)
         except Exception:
             raise RuntimeError('Login failed - check the email and password.')
-        ctx.storage_state(path=auth_file)
+        try:
+            ctx.storage_state(path=auth_file, indexed_db=True)
+        except TypeError:
+            ctx.storage_state(path=auth_file)
 
 
-def _start_browser_context(pw, headless, auth_file, email, password):
-    """Launch Chromium, load saved storage_state if present, and verify login."""
-    browser = pw.chromium.launch(headless=headless)
-    try:
+def _start_browser_context(pw, headless, auth_file, email, password, profile_dir=None):
+    """Launch Chromium (using persistent profile when available), load state, and verify login."""
+    if profile_dir and os.path.isdir(profile_dir) and hasattr(pw.chromium, 'launch_persistent_context'):
+        ctx = pw.chromium.launch_persistent_context(profile_dir, headless=headless)
+        browser = getattr(ctx, 'browser', None)
+    else:
+        browser = pw.chromium.launch(headless=headless)
         ctx = (
             browser.new_context(storage_state=auth_file)
             if os.path.exists(auth_file) and os.path.getsize(auth_file) > 0
             else browser.new_context()
         )
+        if hasattr(ctx, 'add_init_script') and os.path.exists(auth_file) and os.path.getsize(auth_file) > 0:
+            try:
+                raw_state = json.load(open(auth_file, encoding='utf8'))
+                ss_data = raw_state.get('_session_storage') if isinstance(raw_state, dict) else None
+                if isinstance(ss_data, dict) and ss_data:
+                    ctx.add_init_script(
+                        f'(() => {{ const d = {json.dumps(ss_data)}; '
+                        'for (const [k, v] of Object.entries(d)) { try { sessionStorage.setItem(k, v); } catch (e) {} } })();'
+                    )
+            except Exception:
+                pass
+    try:
         ctx.set_default_timeout(60000)
         login_page = ctx.new_page()
         try:
@@ -189,16 +211,20 @@ def _start_browser_context(pw, headless, auth_file, email, password):
                 login_page.close()
         return browser, ctx
     except Exception:
-        if browser.is_connected():
+        try:
+            ctx.close()
+        except Exception:
+            pass
+        if browser is not None and browser.is_connected():
             browser.close()
         raise
 
 
-def _restart_browser_context(pw, browser, headless, auth_file, email, password):
+def _restart_browser_context(pw, browser, headless, auth_file, email, password, profile_dir=None):
     """Recover from a crashed browser/context by closing the old instance and starting fresh."""
-    if browser.is_connected():
+    if browser is not None and browser.is_connected():
         browser.close()
-    return _start_browser_context(pw, headless, auth_file, email, password)
+    return _start_browser_context(pw, headless, auth_file, email, password, profile_dir=profile_dir)
 
 
 def _wait_for_product_creation(page, error_screenshot, timeout=15000):
@@ -431,133 +457,10 @@ def _collect_local_images(base_dir, product):
     return image_paths
 
 
-def upload_products_api(
-    products,
-    email='',
-    password='',
-    out_dir='.',
-    dry_run=True,
-    default_price=None,
-    on_progress=None,
-    confirm_prices=False,
-    client=None,
-    jwt_token=None,
-    api_base_url=None,
-    allow_missing_price=False,
-):
-    """Upload products directly via CustomerBackend REST API without opening a browser."""
-    blocked = validate_upload_prices(
-        products, require_price_source=not dry_run, confirm_prices=confirm_prices,
-        allow_missing_price=allow_missing_price,
-    )
-    if blocked:
-        details = '; '.join(format_upload_price_errors(
-            products, require_price_source=not dry_run, confirm_prices=confirm_prices,
-            allow_missing_price=allow_missing_price,
-        )[:10])
-        raise ValueError(f'Upload blocked due to invalid/missing/unconfirmed prices: {details}')
-
-    if client is None:
-        token = (jwt_token or os.environ.get('HINCHMART_SELLER_JWT') or '').strip() or None
-        client = customer_backend.CustomerBackendClient(
-            base_url=api_base_url,
-            access_token=token,
-        )
-
-    if not dry_run and (client.auth is None or customer_backend.is_jwt_expired(client.auth.access_token)):
-        client.authenticate_with_password(email, password, require_seller=True)
-
-    results = []
-    todo = [p for p in products if p.get('include', True)]
-    for i, p in enumerate(todo, 1):
-        try:
-            if not dry_run and already_created(out_dir, p['sku']):
-                status = 'SKIPPED_ALREADY_CREATED'
-            else:
-                cat = p.get('catalog') or {}
-                if not (cat.get('category') and cat.get('subcategory') and cat.get('brand')):
-                    raise ValueError('Category / Subcategory / Brand not chosen')
-
-                price, err = validate_product_price(
-                    p, require_price_source=not dry_run, confirm_prices=confirm_prices,
-                    allow_missing_price=allow_missing_price,
-                )
-                if err:
-                    raise ValueError(f'Blocked upload for {p.get("sku", "UNKNOWN")}: {err}')
-
-                image_paths = _collect_local_images(out_dir, p)
-                if not image_paths and not dry_run:
-                    raise ValueError(f'No valid local images found for {p.get("sku", "UNKNOWN")}.')
-
-                brand_raw = cat.get('brand')
-                brand_id = int(brand_raw) if str(brand_raw).isdigit() else client.resolve_brand_id(
-                    brand_raw,
-                    category_id=int(cat['category']) if str(cat.get('category')).isdigit() else None,
-                    subcategory_id=int(cat['subcategory']) if str(cat.get('subcategory')).isdigit() else None,
-                )
-                if brand_id is None:
-                    raise ValueError(f'Could not map brand {brand_raw!r} to a backend brandId.')
-
-                if dry_run:
-                    product_copy = dict(p)
-                    product_copy['price'] = price
-                    client.build_product_payload(product_copy, image_urls=['https://dry-run.local/image.jpg'], brand_id=brand_id)
-                    status = 'DRY_RUN_OK'
-                else:
-                    if p.get('sku') and client.product_exists_by_sku(p['sku']):
-                        status = 'SKIPPED_ALREADY_CREATED'
-                    else:
-                        uploaded_urls = [client.upload_image(img_path, folder='products') for img_path in image_paths]
-                        product_copy = dict(p)
-                        product_copy['price'] = price
-                        payload = client.build_product_payload(product_copy, image_urls=uploaded_urls, brand_id=brand_id)
-                        created = client.create_product(payload, check_duplicate=False)
-                        pid = created.get('id') or created.get('productId') or ''
-                        status = f'CREATED | {pid}' if pid else 'CREATED'
-        except customer_backend.DuplicateProductError:
-            status = 'SKIPPED_ALREADY_CREATED'
-        except Exception as e:
-            status = 'ERROR ' + re.sub(r'\s+', ' ', str(e))[:160]
-
-        try:
-            _log(out_dir, p['sku'], p['title'], status)
-        except OSError as e:
-            log_error = re.sub(r'\s+', ' ', str(e))[:180]
-            status = f'{status} | RESULTS_LOG_WRITE_FAILED: {log_error}'
-
-        results.append({'sku': p['sku'], 'title': p['title'], 'status': status})
-        if on_progress:
-            on_progress(i, len(todo), p['sku'], status)
-
-    return results
-
-
 def upload_products(products, email, password, out_dir='.', dry_run=True, headless=True,
                     default_price=None, on_progress=None, confirm_prices=False, auth_file=None,
-                    use_api=None, client=None, jwt_token=None, api_base_url=None, allow_missing_price=False):
-    """Returns a list of {'sku','title','status'}. Prefers CustomerBackend REST API when configured."""
-    api_configured = bool(
-        client is not None
-        or jwt_token
-        or api_base_url
-        or os.environ.get('HINCHMART_API_BASE_URL')
-        or os.environ.get('CUSTOMER_BACKEND_URL')
-    )
-    if use_api is True or (use_api is None and api_configured):
-        return upload_products_api(
-            products,
-            email=email,
-            password=password,
-            out_dir=out_dir,
-            dry_run=dry_run,
-            default_price=default_price,
-            on_progress=on_progress,
-            confirm_prices=confirm_prices,
-            client=client,
-            jwt_token=jwt_token,
-            api_base_url=api_base_url,
-            allow_missing_price=allow_missing_price,
-        )
+                    allow_missing_price=False, profile_dir=None):
+    """Returns a list of {'sku','title','status'}. Uses the deployed Playwright seller portal."""
     # Fail fast before launching Playwright if any included product lacks a valid/confirmed price.
     blocked = validate_upload_prices(
         products, require_price_source=not dry_run, confirm_prices=confirm_prices,
@@ -579,7 +482,8 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
     todo = [p for p in products if p.get('include', True)]
     try:
         with sync_playwright() as pw:
-            browser, ctx = _start_browser_context(pw, headless, auth_file, email, password)
+            start_kw = {'profile_dir': profile_dir} if profile_dir else {}
+            browser, ctx = _start_browser_context(pw, headless, auth_file, email, password, **start_kw)
             try:
                 for i, p in enumerate(todo, 1):
                     page = None
@@ -587,16 +491,16 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                         if not dry_run and already_created(out_dir, p['sku']):
                             status = 'SKIPPED_ALREADY_CREATED'
                         else:
-                            if not browser.is_connected():
+                            if browser is not None and not browser.is_connected():
                                 browser, ctx = _start_browser_context(
-                                    pw, headless, auth_file, email, password,
+                                    pw, headless, auth_file, email, password, **start_kw,
                                 )
                             try:
                                 page = ctx.new_page()
                             except PlaywrightError:
                                 # Context can close unexpectedly on long runs; restart and retry page creation.
                                 browser, ctx = _restart_browser_context(
-                                    pw, browser, headless, auth_file, email, password,
+                                    pw, browser, headless, auth_file, email, password, **start_kw,
                                 )
                                 page = ctx.new_page()
                             fill_kw = {'confirm_prices': confirm_prices}
@@ -639,7 +543,7 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                     ctx.close()
                 except Exception:
                     pass
-                if browser.is_connected():
+                if browser is not None and browser.is_connected():
                     browser.close()
     finally:
         if temp_auth_file and os.path.exists(temp_auth_file):
@@ -660,16 +564,14 @@ if __name__ == '__main__':
     ap.add_argument('--confirm-prices', action='store_true',
                     help='seller explicitly confirms included prices with no recorded source')
     ap.add_argument('--auth-file', default=None, help='isolated seller storage_state JSON path')
-    ap.add_argument('--use-api', action='store_true', help='force CustomerBackend REST API upload')
-    ap.add_argument('--jwt-stdin', action='store_true', help='read HinchMart seller JWT from stdin')
+    ap.add_argument('--profile-dir', default=None, help='isolated seller persistent Chromium profile dir')
     ap.add_argument('--allow-missing-price', action='store_true',
                     help='allow publishing products without a price (admin sets price manually)')
     a = ap.parse_args()
     email = os.environ.get('SELLER_EMAIL', '')
     password = os.environ.get('SELLER_PASSWORD', '')
-    jwt_token = sys.stdin.read().strip() if a.jwt_stdin else os.environ.get('HINCHMART_SELLER_JWT', '')
-    if not a.auth_file and not jwt_token and not (email and password):
-        print('FATAL|Pass --auth-file, --jwt-stdin, or set SELLER_EMAIL and SELLER_PASSWORD / HINCHMART_SELLER_JWT', flush=True); sys.exit(1)
+    if not a.auth_file and not a.profile_dir and not (email and password):
+        print('FATAL|Pass --auth-file, --profile-dir, or set SELLER_EMAIL and SELLER_PASSWORD', flush=True); sys.exit(1)
     prods = json.load(open(os.path.join(a.out_dir, 'products.json'), encoding='utf8'))
     def prog(i, n, sku, status):
         print(f'RESULT|{i}|{n}|{sku}|{status}', flush=True)
@@ -677,7 +579,7 @@ if __name__ == '__main__':
         upload_products(prods, email, password, a.out_dir, dry_run=not a.live, headless=a.headless,
                         default_price=a.default_price, on_progress=prog,
                         confirm_prices=a.confirm_prices, auth_file=a.auth_file,
-                        use_api=True if a.use_api else None, jwt_token=jwt_token or None,
-                        allow_missing_price=a.allow_missing_price)
+                        allow_missing_price=a.allow_missing_price,
+                        profile_dir=a.profile_dir)
     except Exception as e:
         print('FATAL|' + str(e), flush=True); sys.exit(1)

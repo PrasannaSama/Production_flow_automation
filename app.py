@@ -8,53 +8,9 @@ import streamlit as st
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, 'work')
 ROOMS = os.path.join(HERE, 'rooms')
-import customer_backend
-
 _STATIC_TREE_PATH = os.path.join(HERE, 'catalog_tree.json')
-
-
-def _merge_live_brands_into_tree(base_tree: dict, brands: list[dict]) -> dict:
-    """Replace static brand maps in base_tree with live brands from /api/brands by subcategoryId."""
-    merged = json.loads(json.dumps(base_tree))
-    sub_id_to_brands: dict[str, dict[str, str]] = {}
-    for brand in brands or []:
-        bid = brand.get('brandId') or brand.get('id')
-        bname = (brand.get('name') or '').strip()
-        sub_id = brand.get('subcategoryId')
-        if not bid or not bname or sub_id is None:
-            continue
-        sub_id_to_brands.setdefault(str(sub_id), {})[bname] = str(bid)
-
-    for cat_data in merged.values():
-        for sub_data in (cat_data.get('subs') or {}).values():
-            sid = str(sub_data.get('id') or '')
-            if sid in sub_id_to_brands:
-                sub_data['brands'] = sub_id_to_brands[sid]
-    return merged
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def load_catalog_tree() -> dict:
-    """Load category/subcategory/brand tree from CustomerBackend API with catalog_tree.json fallback."""
-    with open(_STATIC_TREE_PATH, encoding='utf8') as f:
-        static_tree = json.load(f)
-    api_base = (os.environ.get('HINCHMART_API_BASE_URL') or os.environ.get('CUSTOMER_BACKEND_URL') or '').strip()
-    if not api_base:
-        return static_tree
-    try:
-        client = customer_backend.CustomerBackendClient(base_url=api_base)
-        live_tree = client.fetch_catalog_tree(active_only=True)
-        if live_tree:
-            return live_tree
-        live_brands = client.fetch_brands(active=True)
-        if live_brands:
-            return _merge_live_brands_into_tree(static_tree, live_brands)
-    except Exception:
-        pass
-    return static_tree
-
-
-TREE = load_catalog_tree()
+with open(_STATIC_TREE_PATH, encoding='utf8') as _tree_file:
+    TREE = json.load(_tree_file)
 
 st.set_page_config(page_title='Prodexa — Seller Dashboard', page_icon='🛍️', layout='wide')
 import ui_glass
@@ -1390,15 +1346,10 @@ elif ss.nav_page == 'Add Products':
                         st.error('Real upload blocked until you confirm prices without a recorded source.')
                         st.stop()
                     seller_auth.validate_seller_path(WORK, sess.seller_id, ss.out_dir)
-                    use_api_upload = bool(
-                        getattr(sess, 'jwt_token', None)
-                        or os.environ.get('HINCHMART_API_BASE_URL')
-                        or os.environ.get('CUSTOMER_BACKEND_URL')
-                    )
                     tmp_auth = None
-                    if not use_api_upload or (sess.enc_state_path and os.path.exists(sess.enc_state_path)):
-                        if sess.enc_state_path:
-                            tmp_auth = seller_auth.decrypt_storage_state_to_temp(sess)
+                    if sess.enc_state_path and os.path.exists(sess.enc_state_path):
+                        tmp_auth = seller_auth.decrypt_storage_state_to_temp(sess)
+                    profile_dir = getattr(sess, 'profile_dir', None)
                     results = []
                     try:
                         with _seller_upload_lock(SELLER_WORK):
@@ -1409,11 +1360,8 @@ elif ss.nav_page == 'Add Products':
                                 cmd = [sys.executable, os.path.join(HERE, 'uploader.py'), ss.out_dir, '--headless']
                                 if tmp_auth:
                                     cmd.extend(['--auth-file', tmp_auth])
-                                if use_api_upload:
-                                    cmd.append('--use-api')
-                                jwt_token = getattr(sess, 'jwt_token', None) or ''
-                                if jwt_token:
-                                    cmd.append('--jwt-stdin')
+                                if profile_dir and os.path.isdir(profile_dir):
+                                    cmd.extend(['--profile-dir', profile_dir])
                                 if mode.startswith('Create'):
                                     cmd.append('--live')
                                     if confirm_prices:
@@ -1423,16 +1371,12 @@ elif ss.nav_page == 'Add Products':
                                 proc = subprocess.Popen(
                                     cmd,
                                     env=env,
-                                    stdin=subprocess.PIPE if jwt_token else None,
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT,
                                     text=True,
                                     encoding='utf-8',
                                 )
-                                if jwt_token and proc.stdin is not None:
-                                    proc.stdin.write(jwt_token + '\n')
-                                    proc.stdin.close()
-                                start_msg = 'Uploading via HinchMart API…' if use_api_upload else 'Starting browser…'
+                                start_msg = 'Starting browser…'
                                 bar, box = st.progress(0.0, text=start_msg), st.empty()
                                 fatal_emitted = False
                                 try:
