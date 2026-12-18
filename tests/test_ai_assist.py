@@ -20,6 +20,40 @@ def _http_error(message, status=400):
     )
 
 
+def test_retry_with_backoff_uses_provider_delay_for_quota_error():
+    calls = []
+    sleeps = []
+
+    def flaky():
+        calls.append(True)
+        if len(calls) == 1:
+            raise RuntimeError(
+                'Gemini error 429: {"error":{"code":429,"message":"Quota exceeded",'
+                '"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"37s"}]}}'
+            )
+        return 'ok'
+
+    result = ai_assist.retry_with_backoff(
+        flaky,
+        max_attempts=2,
+        base_delay=2,
+        max_delay=60,
+        sleep_fn=sleeps.append,
+    )
+
+    assert result == 'ok'
+    assert len(calls) == 2
+    assert 37 <= sleeps[0] <= 38.5
+
+
+def test_friendly_error_message_explains_gemini_quota():
+    message = ai_assist.friendly_error_message(
+        RuntimeError('Gemini error 429: You exceeded your current quota')
+    )
+    assert 'quota exceeded' in message.lower()
+    assert 'billing' in message.lower()
+
+
 def test_openai_compat_retries_new_model_parameter_error(monkeypatch):
     calls = []
 

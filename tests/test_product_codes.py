@@ -54,6 +54,8 @@ def test_smart_reader_is_default_and_fast_reader_is_available_in_app():
         authenticated_at=time.time(), expires_at=time.time() + 3600,
         enc_state_path='', key_bytes=b'0' * 32,
     )
+    at.session_state['nav_page'] = 'Add Products'
+    at.session_state['wizard_step'] = 1
     at.run()
     assert not at.exception
     reader = next(r for r in at.radio if r.label == 'How should the catalogue be read?')

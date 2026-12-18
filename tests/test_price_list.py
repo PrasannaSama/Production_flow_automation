@@ -289,6 +289,8 @@ def test_price_review_ui_renders_extracted_rows_and_manual_ambiguous_choice(tmp_
     app.session_state['used_reader'] = 'test'
     app.session_state['pl_entries'] = entries
     app.session_state['pl_review'] = review
+    app.session_state['nav_page'] = 'Add Products'
+    app.session_state['wizard_step'] = 2
     app.run()
 
     assert not app.exception

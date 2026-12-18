@@ -33,7 +33,34 @@ def is_transient_error(exc):
     return any(k in msg for k in ('timed out', 'timeout', '503', '429', '502', '504', 'high demand', 'temporarily'))
 
 
-def retry_with_backoff(fn, max_attempts=3, base_delay=2.0, max_delay=20.0, sleep_fn=time.sleep):
+def retry_delay_seconds(exc):
+    """Return a provider-recommended retry delay, when the error message provides one."""
+    msg = str(exc)
+    for pattern in (
+        r'retrydelay["\']?\s*[:=]\s*["\']?(\d+(?:\.\d+)?)s',
+        r'retry in ([\d.]+)s',
+        r'retry after ([\d.]+)s',
+    ):
+        match = re.search(pattern, msg, re.I)
+        if match:
+            return float(match.group(1))
+    return None
+
+
+def friendly_error_message(exc):
+    """Convert provider/API failures into a short, actionable user-facing message."""
+    msg = str(exc)
+    low = msg.lower()
+    if '429' in low or 'quota' in low or 'resource_exhausted' in low:
+        return 'Gemini quota exceeded (HTTP 429). Check or add Gemini API quota/billing; the free-tier quota may be exhausted.'
+    if any(k in low for k in ('timeout', 'timed out')):
+        return 'The AI provider timed out while reading the page.'
+    if any(k in low for k in ('503', '502', '504', 'high demand', 'temporarily unavailable', 'overload')):
+        return 'The AI provider is temporarily overloaded. Retry in a few minutes.'
+    return msg[:180]
+
+
+def retry_with_backoff(fn, max_attempts=3, base_delay=2.0, max_delay=60.0, sleep_fn=time.sleep):
     """Retry fn() on transient errors using exponential backoff with jitter."""
     last_exc = None
     for attempt in range(max_attempts):
@@ -44,8 +71,9 @@ def retry_with_backoff(fn, max_attempts=3, base_delay=2.0, max_delay=20.0, sleep
             # Fail immediately on permanent errors or once the retry budget is exhausted.
             if not is_transient_error(exc) or attempt >= max_attempts - 1:
                 raise
-            # Add random jitter to exponential backoff to avoid synchronized retry bursts.
-            delay = min(max_delay, base_delay * (2 ** attempt)) + random.uniform(0, 0.5 * base_delay)
+            recommended = retry_delay_seconds(exc)
+            delay = recommended if recommended is not None else base_delay * (2 ** attempt)
+            delay = min(max_delay, delay) + random.uniform(0, 0.5 * base_delay)
             sleep_fn(delay)
     raise last_exc
 

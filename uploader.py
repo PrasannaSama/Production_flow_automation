@@ -87,6 +87,18 @@ def count_upload_statuses(results):
     }
 
 
+def upload_completed(results, expected_count, live):
+    """True when a live run has a terminal success or already-created result for each product."""
+    if not live or expected_count <= 0 or len(results) != expected_count:
+        return False
+    counts = count_upload_statuses(results)
+    return (
+        counts['created'] + counts['skipped'] == expected_count
+        and not counts['errors']
+        and not counts['form_stayed_open']
+    )
+
+
 def _log_path(out_dir):
     """Return the path to the per-job CSV upload log."""
     return os.path.join(out_dir, 'results.csv')

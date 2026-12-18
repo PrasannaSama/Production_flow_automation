@@ -392,7 +392,7 @@ def test_black_liquid_glass_theme_and_login_inside_dashboard():
     from streamlit.testing.v1 import AppTest
 
     cfg = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), '.streamlit', 'config.toml'), encoding='utf8').read()
-    assert '#080808' in cfg and '#111111' in cfg
+    assert '#F4F7F5' in cfg and '#134E3A' in cfg
     for forbidden in ('#3B82F6', '#5146E5', '#22D3EE', '#E91E63', '#8B5CF6'):
         assert forbidden not in cfg
         assert forbidden not in ui_glass.LIQUID_GLASS_CSS
