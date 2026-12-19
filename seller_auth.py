@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -30,7 +31,7 @@ class WorkspaceError(Exception):
 
 @dataclass
 class SellerSession:
-    """In-memory handle for an authenticated seller's encrypted browser/API session."""
+    """In-memory handle for an authenticated seller's encrypted browser session."""
 
     seller_id: str
     email: str
@@ -38,11 +39,17 @@ class SellerSession:
     expires_at: float
     enc_state_path: str
     key_bytes: bytes
-    jwt_token: str | None = None
-    api_seller_id: int | None = None
-    jwt_expires_at: float | None = None
-    refresh_token: str | None = None
-    profile_dir: str | None = None
+
+
+def chromium_launch_args() -> list[str]:
+    """Return container-safe Chromium flags only when running in a Linux container/root environment."""
+    if not sys.platform.startswith('linux'):
+        return []
+    in_container = os.path.exists('/.dockerenv') or os.environ.get('PRODEXA_CHROMIUM_NO_SANDBOX') == '1'
+    is_root = hasattr(os, 'geteuid') and os.geteuid() == 0
+    if in_container or is_root:
+        return ['--no-sandbox', '--disable-dev-shm-usage']
+    return []
 
 
 def derive_seller_id(email: str) -> str:
@@ -144,20 +151,18 @@ def authenticate_seller(
     pw_factory = _playwright_factory or sync_playwright
     auth_dir = os.path.join(get_seller_root(work_root, seller_id), '.auth')
     os.makedirs(auth_dir, exist_ok=True)
-    profile_dir = os.path.join(auth_dir, 'browser_profile')
+    # Remove any legacy unencrypted persistent browser_profile directory from prior versions.
+    legacy_profile_dir = os.path.join(auth_dir, 'browser_profile')
+    if os.path.isdir(legacy_profile_dir):
+        shutil.rmtree(legacy_profile_dir, ignore_errors=True)
+
+    launch_args = chromium_launch_args() if _playwright_factory is None else []
+    launch_kw = {'args': launch_args} if launch_args else {}
 
     with pw_factory() as pw:
-        use_persistent = _playwright_factory is None and hasattr(pw.chromium, 'launch_persistent_context')
-        if use_persistent:
-            shutil.rmtree(profile_dir, ignore_errors=True)
-            os.makedirs(profile_dir, exist_ok=True)
-            ctx = pw.chromium.launch_persistent_context(profile_dir, headless=True)
-            browser = None
-            page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        else:
-            browser = pw.chromium.launch(headless=True)
-            ctx = browser.new_context()
-            page = ctx.new_page()
+        browser = pw.chromium.launch(headless=True, **launch_kw)
+        ctx = browser.new_context()
+        page = ctx.new_page()
         try:
             # Open /login directly so Next.js client-side redirect timing cannot skip credential submission.
             page.goto(f'{BASE}/login', wait_until='domcontentloaded', timeout=timeout_ms)
@@ -212,10 +217,15 @@ def authenticate_seller(
         except Exception as e:
             raise AuthError(f'Could not reach HinchMart seller portal: {e}') from e
         finally:
-            if browser is not None:
-                browser.close()
-            else:
+            try:
                 ctx.close()
+            except Exception:
+                pass
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
 
     # Store Fernet-encrypted storage_state inside seller's auth folder; keep key in memory only
     enc_path = os.path.join(auth_dir, 'state.enc')
@@ -232,7 +242,6 @@ def authenticate_seller(
         expires_at=now + ttl_seconds,
         enc_state_path=enc_path,
         key_bytes=key,
-        profile_dir=profile_dir if os.path.isdir(profile_dir) else None,
     )
 
 
@@ -272,7 +281,7 @@ def temporary_storage_state(session: SellerSession):
 
 
 def logout_seller(session: SellerSession | None) -> None:
-    """Remove the seller's persisted encrypted session and browser profile on sign-out."""
+    """Remove the seller's persisted encrypted session and any legacy browser profile on sign-out."""
     if session is None:
         return
     try:
@@ -281,7 +290,9 @@ def logout_seller(session: SellerSession | None) -> None:
     except OSError:
         pass
     try:
-        if getattr(session, 'profile_dir', None) and os.path.isdir(session.profile_dir):
-            shutil.rmtree(session.profile_dir, ignore_errors=True)
+        if session.enc_state_path:
+            legacy_profile = os.path.join(os.path.dirname(session.enc_state_path), 'browser_profile')
+            if os.path.isdir(legacy_profile):
+                shutil.rmtree(legacy_profile, ignore_errors=True)
     except OSError:
         pass

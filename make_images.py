@@ -35,12 +35,26 @@ def font(size, bold=False):
     return ImageFont.load_default()
 
 def trim_white(img, tol=245):
-    """Crop white outer margins from a product photo so it fills infographic and texture frames."""
-    a = np.array(img.convert('RGB'))
-    # Treat pixels with any channel below tol as non-white foreground content.
-    mask = (a < tol).any(axis=2)
+    """Crop white/transparent outer margins from a product photo; return unchanged if empty/all-white."""
+    if img is None:
+        return None
+    if img.size[0] == 0 or img.size[1] == 0:
+        return img.copy()
+    has_alpha = img.mode in ('RGBA', 'LA', 'PA') or (img.mode == 'P' and 'transparency' in img.info)
+    if has_alpha:
+        rgba = img.convert('RGBA')
+        alpha = np.array(rgba.getchannel('A'))
+        rgb = np.array(rgba.convert('RGB'))
+        # Only pixels that are both opaque enough and non-white count as foreground.
+        mask = (alpha > 8) & (rgb < tol).any(axis=2)
+    else:
+        a = np.array(img.convert('RGB'))
+        # Treat pixels with any channel below tol as non-white foreground content.
+        mask = (a < tol).any(axis=2)
     ys, xs = np.where(mask)
-    return img.crop((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1))
+    if not len(xs) or not len(ys):
+        return img.copy()
+    return img.crop((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
 
 # ---------------------------------------------------------------- placement suggestions
 def placements(p):
@@ -242,27 +256,37 @@ def make_demo_room(folder='rooms'):
     md.rounded_rectangle([420, 470, 1180, 760], 40, fill=0)               # sofa blocks the wall
     md.ellipse([1290, 650, 1370, 740], fill=0)
     m.save(os.path.join(folder, 'demo_living_mask.png'))
-    json.dump({'wall_quad': [[140, 90], [1460, 90], [1460, 712], [140, 712]], 'wall_width_ft': 11,
-               'wall_height_ft': 7.4, 'mask': 'demo_living_mask.png'},
-              open(os.path.join(folder, 'demo_living.json'), 'w'))
+    with open(os.path.join(folder, 'demo_living.json'), 'w', encoding='utf8') as f:
+        json.dump({'wall_quad': [[140, 90], [1460, 90], [1460, 712], [140, 712]], 'wall_width_ft': 11,
+                   'wall_height_ft': 7.4, 'mask': 'demo_living_mask.png'}, f)
+
+
+def _load_rooms(rooms_dir):
+    """Load room photos paired with their JSON wall-quad configuration using context managers."""
+    rooms = []
+    for f in sorted(glob.glob(os.path.join(rooms_dir, '*.*'))):
+        cfg_path = os.path.splitext(f)[0] + '.json'
+        if f.lower().endswith(('.jpg', '.jpeg', '.png')) and 'mask' not in f.lower() and os.path.exists(cfg_path):
+            with open(cfg_path, encoding='utf8') as cf:
+                rooms.append((f, json.load(cf)))
+    return rooms
 
 
 def add_extra_images(products, base_dir, rooms_dir='rooms', info=True, room=True, only=None):
     """Adds <stem>_info.png and <stem>_room.png after each product's main image (used by the app)."""
     # Discover room photos that have a paired JSON config (excluding mask images).
-    rooms = [(f, json.load(open(os.path.splitext(f)[0] + '.json')))
-             for f in sorted(glob.glob(os.path.join(rooms_dir, '*.*')))
-             if f.lower().endswith(('.jpg', '.jpeg', '.png')) and 'mask' not in f.lower()
-             and os.path.exists(os.path.splitext(f)[0] + '.json')] if room else []
+    rooms = _load_rooms(rooms_dir) if room else []
     for n, p in enumerate(products):
         if only and p['sku'] != only or not p.get('include', True):
             continue
         # Strip previously generated _info/_room images so we always start from the real product photo.
-        source_imgs = [
-            im for im in (p.get('images') or [])
-            if not os.path.basename(im).lower().endswith(('_info.png', '_room.png'))
-        ]
-        active_rel = p.get('active_image') or ''
+        source_imgs = []
+        for im in (p.get('images') or []):
+            norm_im = str(im).replace('\\', '/')
+            if not os.path.basename(norm_im).lower().endswith(('_info.png', '_room.png')):
+                if os.path.isfile(os.path.join(base_dir, *norm_im.split('/'))) and norm_im not in source_imgs:
+                    source_imgs.append(norm_im)
+        active_rel = (p.get('active_image') or '').replace('\\', '/')
         if os.path.basename(active_rel).lower().endswith(('_info.png', '_room.png')):
             active_rel = ''
         main_img = None
@@ -288,7 +312,7 @@ def add_extra_images(products, base_dir, rooms_dir='rooms', info=True, room=True
             rf, cfg = rooms[n % len(rooms)]
             rel = f'images/{stem}_room.png'
             room_image(main_img, rf, cfg, os.path.join(base_dir, rel)); outs.append(rel)
-        p['images'] = ([source_imgs[0]] if (has_main and source_imgs) else []) + outs
+        p['images'] = list(dict.fromkeys(source_imgs + outs))
     return products
 
 def main():
@@ -302,27 +326,11 @@ def main():
     if a.demo_room: make_demo_room(a.rooms); print('demo room created in', a.rooms)
 
     base = os.path.dirname(os.path.abspath(a.products))
-    products = json.load(open(a.products))
-    rooms = [(f, json.load(open(os.path.splitext(f)[0] + '.json')))
-             for f in sorted(glob.glob(os.path.join(a.rooms, '*.*')))
-             if f.lower().endswith(('.jpg', '.jpeg', '.png')) and 'mask' not in f.lower()
-             and os.path.exists(os.path.splitext(f)[0] + '.json')]
-    for n, p in enumerate(products):
-        if a.only and p['sku'] != a.only: continue
-        main_img = imt.active_image_path(base, p)
-        if not main_img or not os.path.isfile(main_img):
-            print(p['sku'], '-> no active image'); continue
-        stem = os.path.splitext(os.path.basename(p['images'][0]))[0].replace('_info', '').replace('_room', '')
-        outs = []
-        info = f'images/{stem}_info.png'
-        infographic(p, main_img, os.path.join(base, info)); outs.append(info)
-        if rooms:
-            rf, cfg = rooms[n % len(rooms)]                      # rotate through your room photos
-            room = f'images/{stem}_room.png'
-            room_image(main_img, rf, cfg, os.path.join(base, room)); outs.append(room)
-        p['images'] = [p['images'][0]] + outs                    # main first, then the extras
-        print(p['sku'], '->', ', '.join(outs))
-    json.dump(products, open(a.products, 'w'), indent=2)
+    with open(a.products, encoding='utf8') as pf:
+        products = json.load(pf)
+    add_extra_images(products, base, rooms_dir=a.rooms, info=True, room=True, only=a.only)
+    with open(a.products, 'w', encoding='utf8') as pf:
+        json.dump(products, pf, indent=2)
 
 if __name__ == '__main__':
     main()

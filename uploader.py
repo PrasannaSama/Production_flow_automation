@@ -178,29 +178,29 @@ def _login(page, ctx, email, password, auth_file):
             ctx.storage_state(path=auth_file)
 
 
-def _start_browser_context(pw, headless, auth_file, email, password, profile_dir=None):
-    """Launch Chromium (using persistent profile when available), load state, and verify login."""
-    if profile_dir and os.path.isdir(profile_dir) and hasattr(pw.chromium, 'launch_persistent_context'):
-        ctx = pw.chromium.launch_persistent_context(profile_dir, headless=headless)
-        browser = getattr(ctx, 'browser', None)
-    else:
-        browser = pw.chromium.launch(headless=headless)
-        ctx = (
-            browser.new_context(storage_state=auth_file)
-            if os.path.exists(auth_file) and os.path.getsize(auth_file) > 0
-            else browser.new_context()
-        )
-        if hasattr(ctx, 'add_init_script') and os.path.exists(auth_file) and os.path.getsize(auth_file) > 0:
-            try:
-                raw_state = json.load(open(auth_file, encoding='utf8'))
-                ss_data = raw_state.get('_session_storage') if isinstance(raw_state, dict) else None
-                if isinstance(ss_data, dict) and ss_data:
-                    ctx.add_init_script(
-                        f'(() => {{ const d = {json.dumps(ss_data)}; '
-                        'for (const [k, v] of Object.entries(d)) { try { sessionStorage.setItem(k, v); } catch (e) {} } })();'
-                    )
-            except Exception:
-                pass
+def _start_browser_context(pw, headless, auth_file, email, password):
+    """Launch Chromium, load decrypted storage_state and sessionStorage, and verify login."""
+    import seller_auth
+    launch_args = seller_auth.chromium_launch_args()
+    launch_kw = {'args': launch_args} if launch_args else {}
+    browser = pw.chromium.launch(headless=headless, **launch_kw)
+    ctx = (
+        browser.new_context(storage_state=auth_file)
+        if os.path.exists(auth_file) and os.path.getsize(auth_file) > 0
+        else browser.new_context()
+    )
+    if hasattr(ctx, 'add_init_script') and os.path.exists(auth_file) and os.path.getsize(auth_file) > 0:
+        try:
+            with open(auth_file, encoding='utf8') as af:
+                raw_state = json.load(af)
+            ss_data = raw_state.get('_session_storage') if isinstance(raw_state, dict) else None
+            if isinstance(ss_data, dict) and ss_data:
+                ctx.add_init_script(
+                    f'(() => {{ const d = {json.dumps(ss_data)}; '
+                    'for (const [k, v] of Object.entries(d)) { try { sessionStorage.setItem(k, v); } catch (e) {} } })();'
+                )
+        except Exception:
+            pass
     try:
         ctx.set_default_timeout(60000)
         login_page = ctx.new_page()
@@ -220,11 +220,11 @@ def _start_browser_context(pw, headless, auth_file, email, password, profile_dir
         raise
 
 
-def _restart_browser_context(pw, browser, headless, auth_file, email, password, profile_dir=None):
+def _restart_browser_context(pw, browser, headless, auth_file, email, password):
     """Recover from a crashed browser/context by closing the old instance and starting fresh."""
     if browser is not None and browser.is_connected():
         browser.close()
-    return _start_browser_context(pw, headless, auth_file, email, password, profile_dir=profile_dir)
+    return _start_browser_context(pw, headless, auth_file, email, password)
 
 
 def _wait_for_product_creation(page, error_screenshot, timeout=15000):
@@ -459,7 +459,7 @@ def _collect_local_images(base_dir, product):
 
 def upload_products(products, email, password, out_dir='.', dry_run=True, headless=True,
                     default_price=None, on_progress=None, confirm_prices=False, auth_file=None,
-                    allow_missing_price=False, profile_dir=None):
+                    allow_missing_price=False):
     """Returns a list of {'sku','title','status'}. Uses the deployed Playwright seller portal."""
     # Fail fast before launching Playwright if any included product lacks a valid/confirmed price.
     blocked = validate_upload_prices(
@@ -482,8 +482,7 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
     todo = [p for p in products if p.get('include', True)]
     try:
         with sync_playwright() as pw:
-            start_kw = {'profile_dir': profile_dir} if profile_dir else {}
-            browser, ctx = _start_browser_context(pw, headless, auth_file, email, password, **start_kw)
+            browser, ctx = _start_browser_context(pw, headless, auth_file, email, password)
             try:
                 for i, p in enumerate(todo, 1):
                     page = None
@@ -493,14 +492,14 @@ def upload_products(products, email, password, out_dir='.', dry_run=True, headle
                         else:
                             if browser is not None and not browser.is_connected():
                                 browser, ctx = _start_browser_context(
-                                    pw, headless, auth_file, email, password, **start_kw,
+                                    pw, headless, auth_file, email, password,
                                 )
                             try:
                                 page = ctx.new_page()
                             except PlaywrightError:
                                 # Context can close unexpectedly on long runs; restart and retry page creation.
                                 browser, ctx = _restart_browser_context(
-                                    pw, browser, headless, auth_file, email, password, **start_kw,
+                                    pw, browser, headless, auth_file, email, password,
                                 )
                                 page = ctx.new_page()
                             fill_kw = {'confirm_prices': confirm_prices}
@@ -564,22 +563,21 @@ if __name__ == '__main__':
     ap.add_argument('--confirm-prices', action='store_true',
                     help='seller explicitly confirms included prices with no recorded source')
     ap.add_argument('--auth-file', default=None, help='isolated seller storage_state JSON path')
-    ap.add_argument('--profile-dir', default=None, help='isolated seller persistent Chromium profile dir')
     ap.add_argument('--allow-missing-price', action='store_true',
                     help='allow publishing products without a price (admin sets price manually)')
     a = ap.parse_args()
     email = os.environ.get('SELLER_EMAIL', '')
     password = os.environ.get('SELLER_PASSWORD', '')
-    if not a.auth_file and not a.profile_dir and not (email and password):
-        print('FATAL|Pass --auth-file, --profile-dir, or set SELLER_EMAIL and SELLER_PASSWORD', flush=True); sys.exit(1)
-    prods = json.load(open(os.path.join(a.out_dir, 'products.json'), encoding='utf8'))
+    if not a.auth_file and not (email and password):
+        print('FATAL|Pass --auth-file or set SELLER_EMAIL and SELLER_PASSWORD', flush=True); sys.exit(1)
+    with open(os.path.join(a.out_dir, 'products.json'), encoding='utf8') as pf:
+        prods = json.load(pf)
     def prog(i, n, sku, status):
         print(f'RESULT|{i}|{n}|{sku}|{status}', flush=True)
     try:
         upload_products(prods, email, password, a.out_dir, dry_run=not a.live, headless=a.headless,
                         default_price=a.default_price, on_progress=prog,
                         confirm_prices=a.confirm_prices, auth_file=a.auth_file,
-                        allow_missing_price=a.allow_missing_price,
-                        profile_dir=a.profile_dir)
+                        allow_missing_price=a.allow_missing_price)
     except Exception as e:
         print('FATAL|' + str(e), flush=True); sys.exit(1)

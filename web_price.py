@@ -297,7 +297,10 @@ def lookup_product(p, query_name='', market=True, search=search_web, fetch=True,
 
 def lookup_all(products, query_name='', market=True, only_missing=True, cache_path=None, progress=None, search=search_web, fetch=True, pause=2.5):
     """Run web price lookup across all included products, persisting query cache to disk if given."""
-    cache = json.load(open(cache_path, encoding='utf8')) if cache_path and os.path.exists(cache_path) else {}
+    cache = {}
+    if cache_path and os.path.exists(cache_path):
+        with open(cache_path, encoding='utf8') as cf:
+            cache = json.load(cf)
     todo = [p for p in products if p.get('include', True) and (not only_missing or not p.get('price_source'))]
     for i, p in enumerate(todo, 1):
         if progress: progress(i, len(todo), p['sku'])

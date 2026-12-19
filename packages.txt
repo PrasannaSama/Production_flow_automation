@@ -1,0 +1,3 @@
+fonts-dejavu-core
+libglib2.0-0
+libreoffice

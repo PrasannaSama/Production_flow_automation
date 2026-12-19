@@ -487,7 +487,6 @@ def test_login_does_not_retain_password_in_session_state(tmp_path, monkeypatch):
         expires_at=time.time() + 3600,
         enc_state_path='',
         key_bytes=b'',
-        jwt_token=None,
     )
     monkeypatch.setattr(seller_auth, 'authenticate_seller', lambda *_a, **_kw: fake_sess)
 
